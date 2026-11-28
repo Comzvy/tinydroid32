@@ -253,6 +253,9 @@ public class MainActivity extends Activity {
                 if (info.armeabiV7aLibs == 0 && info.armeabiLibs == 0) {
                     throw new IllegalStateException("Selected APK has no 32-bit ARM libraries (armeabi-v7a/armeabi).");
                 }
+                if (info.arm64Libs > 0) {
+                    throw new IllegalStateException("Selected APK already supports 64-bit (arm64-v8a: " + info.arm64Libs + " libs). Install it directly.");
+                }
                 String base = name.replaceFirst("\\.apk$", "");
                 File outDir = getExternalFilesDir("bridged");
                 if (outDir != null) outDir.mkdirs();
@@ -320,7 +323,7 @@ public class MainActivity extends Activity {
             for (File apk : found) {
                 if (scanGeneration.get() != gen) return;
                 ApkInfo info = inspectApk(apk);
-                if (info.armeabiV7aLibs > 0 || info.armeabiLibs > 0) {
+                if ((info.armeabiV7aLibs > 0 || info.armeabiLibs > 0) && info.arm64Libs == 0) {
                     entries.add(new ApkEntry(apk, info));
                 }
             }
@@ -333,12 +336,12 @@ public class MainActivity extends Activity {
                 }
                 if (entries.isEmpty()) {
                     TextView tv = new TextView(this);
-                    tv.setText("No 32-bit APKs found in Downloads/Documents.\nTap 'Pick APK' to select any APK, or grant All Files Access.");
+                    tv.setText("No 32-bit-only APKs found in Downloads/Documents.\nTap 'Pick APK' to select any 32-bit APK, or grant All Files Access.");
                     tv.setTextColor(Color.parseColor("#8B949E"));
                     apkListLayout.addView(tv);
-                    statusView.setText("Scan complete: 0 32-bit APKs found.");
+                    statusView.setText("Scan complete: 0 32-bit-only APKs found.");
                 } else {
-                    statusView.setText("Found " + entries.size() + " 32-bit APK(s).");
+                    statusView.setText("Found " + entries.size() + " 32-bit-only APK(s).");
                 }
             });
         }).start();
@@ -409,8 +412,8 @@ public class MainActivity extends Activity {
                 ? ("armeabi-v7a: " + info.armeabiV7aLibs)
                 : ("armeabi: " + info.armeabiLibs);
         String parentName = (apk.getParentFile() != null) ? apk.getParentFile().getName() : "";
-        meta.setText(String.format("%.1f MB  |  %s  |  arm64: %d  |  %s/",
-                mb, abiLabel, info.arm64Libs, parentName));
+        meta.setText(String.format("%.1f MB  |  %s  |  32-bit only  |  %s/",
+                mb, abiLabel, parentName));
         meta.setTextColor(Color.parseColor("#8B949E"));
         meta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         meta.setPadding(0, dp(4), 0, dp(10));

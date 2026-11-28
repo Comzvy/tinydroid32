@@ -46,9 +46,99 @@ inline float u32_to_f32(uint32_t u) {
 inline uint32_t intern_egl_ptr(void* p) { return intern_opaque_handle(p); }
 inline void* lookup_egl_ptr(uint32_t h) { return lookup_opaque_handle(h); }
 
-// Interned glGetString cache
-std::mutex g_glstr_mutex;
-std::unordered_map<uint32_t, uint32_t> g_glstr_cache;
+// Per-context GLES version, extension string, and interned glGetString cache
+struct ContextCaps {
+    int major_version = 2;
+    std::string extensions;
+    std::unordered_map<uint32_t, uint32_t> interned_strings;
+    bool initialized = false;
+};
+
+std::mutex g_ctx_caps_mutex;
+std::unordered_map<void*, ContextCaps> g_ctx_caps;
+
+inline void* current_egl_context() {
+    using Fn = void* (*)();
+    static auto fn = reinterpret_cast<Fn>(sym_egl("eglGetCurrentContext"));
+    return fn ? fn() : nullptr;
+}
+
+int parse_gles_major_version(const char* ver) {
+    if (!ver) return 2;
+    const char* p = std::strstr(ver, "OpenGL ES ");
+    if (p) {
+        p += 10;
+        if (*p >= '1' && *p <= '9') return *p - '0';
+    }
+    if (std::strstr(ver, "OpenGL ES-CM")) return 1;
+    return 2;
+}
+
+ContextCaps get_current_context_caps() {
+    void* ctx = current_egl_context();
+    {
+        std::lock_guard<std::mutex> lock(g_ctx_caps_mutex);
+        auto it = g_ctx_caps.find(ctx);
+        if (it != g_ctx_caps.end() && it->second.initialized) {
+            return it->second;
+        }
+    }
+    using GetStrFn = const char* (*)(uint32_t);
+    static auto get_str = reinterpret_cast<GetStrFn>(sym_gl("glGetString"));
+    ContextCaps caps;
+    if (get_str && ctx) {
+        const char* ver = get_str(0x1F02u /* GL_VERSION */);
+        const char* exts = get_str(0x1F03u /* GL_EXTENSIONS */);
+        caps.major_version = parse_gles_major_version(ver);
+        if (exts) {
+            caps.extensions.reserve(std::strlen(exts) + 2);
+            caps.extensions.push_back(' ');
+            caps.extensions.append(exts);
+            caps.extensions.push_back(' ');
+        }
+        caps.initialized = true;
+        std::lock_guard<std::mutex> lock(g_ctx_caps_mutex);
+        auto& dst = g_ctx_caps[ctx];
+        dst.major_version = caps.major_version;
+        dst.extensions = caps.extensions;
+        dst.initialized = true;
+    }
+    return caps;
+}
+
+inline bool context_has_ext(const ContextCaps& caps, const char* ext_token) {
+    if (!ext_token || caps.extensions.empty()) return false;
+    std::string needle;
+    needle.reserve(std::strlen(ext_token) + 2);
+    needle.assign(" ");
+    needle.append(ext_token);
+    needle.push_back(' ');
+    return caps.extensions.find(needle) != std::string::npos;
+}
+
+inline const void* resolve_pixel_ptr_const(uint32_t ptr32, uint32_t pbo_binding_enum) {
+    ContextCaps caps = get_current_context_caps();
+    if (caps.major_version >= 3) {
+        using GetInt = void (*)(uint32_t, int32_t*);
+        static auto get_int = reinterpret_cast<GetInt>(sym_gl("glGetIntegerv"));
+        int32_t pbo = 0;
+        if (get_int) get_int(pbo_binding_enum, &pbo);
+        if (pbo != 0) return reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr32));
+    }
+    return guest_to_host_const(ptr32);
+}
+
+inline void* resolve_pixel_ptr_mut(uint32_t ptr32, uint32_t pbo_binding_enum) {
+    ContextCaps caps = get_current_context_caps();
+    if (caps.major_version >= 3) {
+        using GetInt = void (*)(uint32_t, int32_t*);
+        static auto get_int = reinterpret_cast<GetInt>(sym_gl("glGetIntegerv"));
+        int32_t pbo = 0;
+        if (get_int) get_int(pbo_binding_enum, &pbo);
+        if (pbo != 0) return reinterpret_cast<void*>(static_cast<uintptr_t>(ptr32));
+    }
+    return guest_to_host(ptr32);
+}
 
 // Stack argument helper (index 0 = first stack arg, i.e. 5th word arg)
 inline uint32_t stack_arg(GuestThread& t, int idx) {
@@ -196,7 +286,13 @@ void hle_eglMakeCurrent(GuestThread& t) {
 void hle_eglDestroyContext(GuestThread& t) {
     using Fn = uint32_t (*)(void*, void*);
     static auto fn = reinterpret_cast<Fn>(sym_egl("eglDestroyContext"));
-    t.ret_u32(fn ? fn(lookup_egl_ptr(t.get_reg(0)), lookup_egl_ptr(t.get_reg(1))) : 0);
+    void* dpy = lookup_egl_ptr(t.get_reg(0));
+    void* ctx = lookup_egl_ptr(t.get_reg(1));
+    if (ctx) {
+        std::lock_guard<std::mutex> lock(g_ctx_caps_mutex);
+        g_ctx_caps.erase(ctx);
+    }
+    t.ret_u32(fn ? fn(dpy, ctx) : 0);
 }
 
 void hle_eglDestroySurface(GuestThread& t) {
@@ -275,68 +371,124 @@ void hle_eglSwapBuffers(GuestThread& t) {
     t.ret_u32(fn ? fn(dpy, surf) : 0);
 }
 
-// Extension functions for eglGetProcAddress
-void hle_glDiscardFramebufferEXT(GuestThread& t) {
-    using Fn = void (*)(uint32_t, int32_t, const uint32_t*);
-    using GetProc = void* (*)(const char*);
-    static Fn fn = []() -> Fn {
-        auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
-        return gp ? reinterpret_cast<Fn>(gp("glDiscardFramebufferEXT")) : nullptr;
-    }();
-    if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)),
-               static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(2))));
-}
-
-void hle_glGenVertexArraysOES(GuestThread& t) {
-    using Fn = void (*)(int32_t, uint32_t*);
-    using GetProc = void* (*)(const char*);
-    static Fn fn = []() -> Fn {
-        auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
-        return gp ? reinterpret_cast<Fn>(gp("glGenVertexArraysOES")) : nullptr;
-    }();
-    if (fn) fn(static_cast<int32_t>(t.get_reg(0)),
-               static_cast<uint32_t*>(guest_to_host(t.get_reg(1))));
-}
-
-void hle_glBindVertexArrayOES(GuestThread& t) {
-    using Fn = void (*)(uint32_t);
-    using GetProc = void* (*)(const char*);
-    static Fn fn = []() -> Fn {
-        auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
-        return gp ? reinterpret_cast<Fn>(gp("glBindVertexArrayOES")) : nullptr;
-    }();
-    if (fn) fn(t.get_reg(0));
-}
-
-void hle_glDeleteVertexArraysOES(GuestThread& t) {
-    using Fn = void (*)(int32_t, const uint32_t*);
-    using GetProc = void* (*)(const char*);
-    static Fn fn = []() -> Fn {
-        auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
-        return gp ? reinterpret_cast<Fn>(gp("glDeleteVertexArraysOES")) : nullptr;
-    }();
-    if (fn) fn(static_cast<int32_t>(t.get_reg(0)),
-               static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(1))));
-}
-
 static inline uint32_t stack_arg_early(GuestThread& t, int idx) {
     return guest_read<uint32_t>(t.get_sp() + static_cast<uint32_t>(idx * 4));
 }
 
-static void* get_ext_proc(const char* ext_name, const char* core_fallback = nullptr) {
+static void* lookup_core_proc(const char* name) {
+    if (!name) return nullptr;
+    if (void* f = sym_gl3(name)) return f;
+    if (void* f = sym_gl(name)) return f;
     using GetProc = void* (*)(const char*);
     static auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
-    void* f = gp ? gp(ext_name) : nullptr;
-    if (!f && core_fallback && gp) f = gp(core_fallback);
-    if (!f && core_fallback) f = sym_gl(core_fallback);
-    if (!f && core_fallback) f = sym_gl3(core_fallback);
-    if (!f) f = sym_gl(ext_name);
-    if (!f) f = sym_gl3(ext_name);
-    return f;
+    return gp ? gp(name) : nullptr;
 }
+
+static void* lookup_ext_proc(const char* name) {
+    if (!name) return nullptr;
+    using GetProc = void* (*)(const char*);
+    static auto gp = reinterpret_cast<GetProc>(sym_egl("eglGetProcAddress"));
+    if (gp) {
+        if (void* f = gp(name)) return f;
+    }
+    if (void* f = sym_gl(name)) return f;
+    return sym_gl3(name);
+}
+
+struct GlProcCache {
+    void* core_fn = nullptr;
+    void* ext_fn = nullptr;
+    bool core_checked = false;
+    bool ext_checked = false;
+};
+
+static void* resolve_gl_proc(GlProcCache& cache, const char* core_name,
+                             const char* ext_name, const char* ext_token,
+                             bool prefer_core) {
+    ContextCaps caps = get_current_context_caps();
+    auto get_core = [&]() -> void* {
+        if (!core_name || caps.major_version < 3) return nullptr;
+        if (!cache.core_checked) {
+            cache.core_fn = lookup_core_proc(core_name);
+            cache.core_checked = true;
+        }
+        return cache.core_fn;
+    };
+    auto get_ext = [&]() -> void* {
+        if (!ext_name) return nullptr;
+        if (ext_token && !context_has_ext(caps, ext_token)) return nullptr;
+        if (!cache.ext_checked) {
+            cache.ext_fn = lookup_ext_proc(ext_name);
+            cache.ext_checked = true;
+        }
+        return cache.ext_fn;
+    };
+    if (prefer_core) {
+        if (void* f = get_core()) return f;
+        if (void* f = get_ext()) return f;
+    } else {
+        if (void* f = get_ext()) return f;
+        if (void* f = get_core()) return f;
+    }
+    return nullptr;
+}
+
+// Extension & GLES 3.0 functions
+static void do_glDiscardFramebuffer(GuestThread& t, bool prefer_core) {
+    using Fn = void (*)(uint32_t, int32_t, const uint32_t*);
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glInvalidateFramebuffer", "glDiscardFramebufferEXT", "GL_EXT_discard_framebuffer", prefer_core));
+    if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)),
+               static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(2))));
+}
+void hle_glInvalidateFramebuffer(GuestThread& t) { do_glDiscardFramebuffer(t, true); }
+void hle_glDiscardFramebufferEXT(GuestThread& t) { do_glDiscardFramebuffer(t, false); }
+
+static void do_glGenVertexArrays(GuestThread& t, bool prefer_core) {
+    using Fn = void (*)(int32_t, uint32_t*);
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glGenVertexArrays", "glGenVertexArraysOES", "GL_OES_vertex_array_object", prefer_core));
+    if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<uint32_t*>(guest_to_host(t.get_reg(1))));
+}
+void hle_glGenVertexArrays(GuestThread& t) { do_glGenVertexArrays(t, true); }
+void hle_glGenVertexArraysOES(GuestThread& t) { do_glGenVertexArrays(t, false); }
+
+static void do_glBindVertexArray(GuestThread& t, bool prefer_core) {
+    using Fn = void (*)(uint32_t);
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glBindVertexArray", "glBindVertexArrayOES", "GL_OES_vertex_array_object", prefer_core));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glBindVertexArray(GuestThread& t) { do_glBindVertexArray(t, true); }
+void hle_glBindVertexArrayOES(GuestThread& t) { do_glBindVertexArray(t, false); }
+
+static void do_glDeleteVertexArrays(GuestThread& t, bool prefer_core) {
+    using Fn = void (*)(int32_t, const uint32_t*);
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glDeleteVertexArrays", "glDeleteVertexArraysOES", "GL_OES_vertex_array_object", prefer_core));
+    if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(1))));
+}
+void hle_glDeleteVertexArrays(GuestThread& t) { do_glDeleteVertexArrays(t, true); }
+void hle_glDeleteVertexArraysOES(GuestThread& t) { do_glDeleteVertexArrays(t, false); }
+
+static void do_glIsVertexArray(GuestThread& t, bool prefer_core) {
+    using Fn = uint8_t (*)(uint32_t);
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glIsVertexArray", "glIsVertexArrayOES", "GL_OES_vertex_array_object", prefer_core));
+    t.ret_u32(fn ? fn(t.get_reg(0)) : 0);
+}
+void hle_glIsVertexArray(GuestThread& t) { do_glIsVertexArray(t, true); }
+void hle_glIsVertexArrayOES(GuestThread& t) { do_glIsVertexArray(t, false); }
 
 // Shadow-buffered map/unmap so guest ARM32 code can read/write mapped GPU buffers inside 32-bit guest RAM
 struct MappedBuffer {
+    void*    ctx = nullptr;
+    uint32_t buf_id = 0;
     uint32_t guest_buf = 0;
     void*    host_ptr = nullptr;
     uint32_t length = 0;
@@ -345,7 +497,7 @@ struct MappedBuffer {
 std::mutex g_map_mutex;
 std::unordered_map<uint64_t, MappedBuffer> g_mapped_buffers;
 
-uint64_t mapped_buffer_key(uint32_t target) {
+uint32_t get_bound_buffer_id(uint32_t target) {
     using GetInt = void (*)(uint32_t, int32_t*);
     static auto get_int = reinterpret_cast<GetInt>(sym_gl("glGetIntegerv"));
     uint32_t binding_enum = 0;
@@ -355,43 +507,73 @@ uint64_t mapped_buffer_key(uint32_t target) {
         case 0x88EBu: binding_enum = 0x88EDu; break; // GL_PIXEL_PACK_BUFFER -> GL_PIXEL_PACK_BUFFER_BINDING
         case 0x88ECu: binding_enum = 0x88EFu; break; // GL_PIXEL_UNPACK_BUFFER -> GL_PIXEL_UNPACK_BUFFER_BINDING
         case 0x8A11u: binding_enum = 0x8A28u; break; // GL_UNIFORM_BUFFER -> GL_UNIFORM_BUFFER_BINDING
+        case 0x8C8Eu: binding_enum = 0x8C8Fu; break; // GL_TRANSFORM_FEEDBACK_BUFFER -> GL_TRANSFORM_FEEDBACK_BUFFER_BINDING
         case 0x8F36u: binding_enum = 0x8F36u; break; // GL_COPY_READ_BUFFER_BINDING
         case 0x8F37u: binding_enum = 0x8F37u; break; // GL_COPY_WRITE_BUFFER_BINDING
         default: break;
     }
     int32_t buf_id = 0;
     if (binding_enum && get_int) get_int(binding_enum, &buf_id);
-    return (static_cast<uint64_t>(target) << 32) | static_cast<uint32_t>(buf_id);
+    return static_cast<uint32_t>(buf_id);
 }
 
-void hle_glTexStorage2DEXT(GuestThread& t) {
+uint64_t mapped_buffer_key(uint32_t target, void** out_ctx = nullptr, uint32_t* out_buf_id = nullptr) {
+    void* ctx = current_egl_context();
+    uint32_t buf_id = get_bound_buffer_id(target);
+    if (out_ctx) *out_ctx = ctx;
+    if (out_buf_id) *out_buf_id = buf_id;
+    uint64_t ch = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx));
+    return (ch * 11400714819323198485ull) ^ static_cast<uint64_t>(buf_id);
+}
+
+static void do_glTexStorage2D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glTexStorage2DEXT", "glTexStorage2D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glTexStorage2D", "glTexStorage2DEXT", "GL_EXT_texture_storage", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)));
 }
+void hle_glTexStorage2D(GuestThread& t) { do_glTexStorage2D(t, true); }
+void hle_glTexStorage2DEXT(GuestThread& t) { do_glTexStorage2D(t, false); }
 
-void hle_glTexStorage3DEXT(GuestThread& t) {
+static void do_glTexStorage3D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glTexStorage3DEXT", "glTexStorage3D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glTexStorage3D", "glTexStorage3DEXT", "GL_EXT_texture_storage", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)),
                static_cast<int32_t>(stack_arg_early(t, 1)));
 }
+void hle_glTexStorage3D(GuestThread& t) { do_glTexStorage3D(t, true); }
+void hle_glTexStorage3DEXT(GuestThread& t) { do_glTexStorage3D(t, false); }
 
 void hle_glMapBufferOES(GuestThread& t) {
     using Fn = void* (*)(uint32_t, uint32_t);
     using UnmapFn = uint8_t (*)(uint32_t);
     using GetBufParam = void (*)(uint32_t, uint32_t, int32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glMapBufferOES"));
-    static auto unmap_fn = reinterpret_cast<UnmapFn>(get_ext_proc("glUnmapBufferOES", "glUnmapBuffer"));
+    using GetErrFn = uint32_t (*)();
+    static GlProcCache map_cache;
+    static GlProcCache unmap_cache;
     static auto get_param = reinterpret_cast<GetBufParam>(sym_gl("glGetBufferParameteriv"));
+    static auto get_err = reinterpret_cast<GetErrFn>(sym_gl("glGetError"));
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        map_cache, nullptr, "glMapBufferOES", "GL_OES_mapbuffer", false));
+    auto unmap_fn = reinterpret_cast<UnmapFn>(resolve_gl_proc(
+        unmap_cache, "glUnmapBuffer", "glUnmapBufferOES", "GL_OES_mapbuffer", false));
     uint32_t target = t.get_reg(0);
     uint32_t access = t.get_reg(1);
     int32_t buf_size = 0;
     if (get_param) get_param(target, 0x8764 /* GL_BUFFER_SIZE */, &buf_size);
     void* hp = fn ? fn(target, access) : nullptr;
     if (!hp || buf_size <= 0) {
+        static int s_err_count = 0;
+        if (s_err_count < 16) {
+            ++s_err_count;
+            LOGE("glMapBufferOES(target=0x%x, access=0x%x, size=%d) returned NULL (fn=%p, err=0x%x)",
+                 target, access, buf_size, reinterpret_cast<void*>(fn), get_err ? get_err() : 0u);
+        }
         if (hp && unmap_fn) unmap_fn(target);
         t.ret_u32(0);
         return;
@@ -409,50 +591,86 @@ void hle_glMapBufferOES(GuestThread& t) {
     if (access_bits & 0x0001u) {
         std::memcpy(guest_to_host(gbuf), hp, static_cast<size_t>(buf_size));
     }
-    uint64_t key = mapped_buffer_key(target);
+    void* ctx = nullptr;
+    uint32_t buf_id = 0;
+    uint64_t key = mapped_buffer_key(target, &ctx, &buf_id);
     {
         std::lock_guard<std::mutex> lock(g_map_mutex);
         auto it = g_mapped_buffers.find(key);
         if (it != g_mapped_buffers.end() && it->second.guest_buf) {
             guest_free(it->second.guest_buf);
         }
-        g_mapped_buffers[key] = {gbuf, hp, static_cast<uint32_t>(buf_size), access_bits};
+        g_mapped_buffers[key] = {ctx, buf_id, gbuf, hp, static_cast<uint32_t>(buf_size), access_bits};
     }
     t.ret_u32(gbuf);
 }
 
-void hle_glMapBufferRangeEXT(GuestThread& t) {
+static void do_glMapBufferRange(GuestThread& t, bool prefer_core) {
     using Fn = void* (*)(uint32_t, intptr_t, intptr_t, uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glMapBufferRangeEXT", "glMapBufferRange"));
+    using UnmapFn = uint8_t (*)(uint32_t);
+    using GetErrFn = uint32_t (*)();
+    static GlProcCache map_cache;
+    static GlProcCache unmap_cache;
+    static auto get_err = reinterpret_cast<GetErrFn>(sym_gl("glGetError"));
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        map_cache, "glMapBufferRange", "glMapBufferRangeEXT", "GL_EXT_map_buffer_range", prefer_core));
+    auto unmap_fn = reinterpret_cast<UnmapFn>(resolve_gl_proc(
+        unmap_cache, "glUnmapBuffer", "glUnmapBufferOES", "GL_OES_mapbuffer", prefer_core));
     uint32_t target = t.get_reg(0);
     int32_t offset = static_cast<int32_t>(t.get_reg(1));
     int32_t length = static_cast<int32_t>(t.get_reg(2));
     uint32_t access = t.get_reg(3);
-    void* hp = fn ? fn(target, offset, length, access) : nullptr;
+    if (!fn) {
+        static bool logged_missing = false;
+        if (!logged_missing) {
+            logged_missing = true;
+            LOGE("glMapBufferRange unavailable for current context");
+        }
+        t.ret_u32(0);
+        return;
+    }
+    void* hp = fn(target, offset, length, access);
     if (!hp || length <= 0) {
+        static int s_err_count = 0;
+        if (s_err_count < 16) {
+            ++s_err_count;
+            LOGE("glMapBufferRange(target=0x%x, off=%d, len=%d, access=0x%x) returned NULL (err=0x%x)",
+                 target, offset, length, access, get_err ? get_err() : 0u);
+        }
+        if (hp && unmap_fn) unmap_fn(target);
         t.ret_u32(0);
         return;
     }
     uint32_t gbuf = guest_malloc(static_cast<uint32_t>(length));
-    if (!gbuf) { t.ret_u32(0); return; }
+    if (!gbuf) {
+        if (unmap_fn) unmap_fn(target);
+        t.ret_u32(0);
+        return;
+    }
     if (access & 0x0001u /* GL_MAP_READ_BIT */) {
         std::memcpy(guest_to_host(gbuf), hp, static_cast<size_t>(length));
     }
-    uint64_t key = mapped_buffer_key(target);
+    void* ctx = nullptr;
+    uint32_t buf_id = 0;
+    uint64_t key = mapped_buffer_key(target, &ctx, &buf_id);
     {
         std::lock_guard<std::mutex> lock(g_map_mutex);
         auto it = g_mapped_buffers.find(key);
         if (it != g_mapped_buffers.end() && it->second.guest_buf) {
             guest_free(it->second.guest_buf);
         }
-        g_mapped_buffers[key] = {gbuf, hp, static_cast<uint32_t>(length), access};
+        g_mapped_buffers[key] = {ctx, buf_id, gbuf, hp, static_cast<uint32_t>(length), access};
     }
     t.ret_u32(gbuf);
 }
+void hle_glMapBufferRange(GuestThread& t) { do_glMapBufferRange(t, true); }
+void hle_glMapBufferRangeEXT(GuestThread& t) { do_glMapBufferRange(t, false); }
 
-void hle_glFlushMappedBufferRangeEXT(GuestThread& t) {
+static void do_glFlushMappedBufferRange(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, intptr_t, intptr_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glFlushMappedBufferRangeEXT", "glFlushMappedBufferRange"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glFlushMappedBufferRange", "glFlushMappedBufferRangeEXT", "GL_EXT_map_buffer_range", prefer_core));
     uint32_t target = t.get_reg(0);
     int32_t offset = static_cast<int32_t>(t.get_reg(1));
     int32_t length = static_cast<int32_t>(t.get_reg(2));
@@ -472,10 +690,14 @@ void hle_glFlushMappedBufferRangeEXT(GuestThread& t) {
     }
     if (fn) fn(target, offset, length);
 }
+void hle_glFlushMappedBufferRange(GuestThread& t) { do_glFlushMappedBufferRange(t, true); }
+void hle_glFlushMappedBufferRangeEXT(GuestThread& t) { do_glFlushMappedBufferRange(t, false); }
 
-void hle_glUnmapBufferOES(GuestThread& t) {
+static void do_glUnmapBuffer(GuestThread& t, bool prefer_core) {
     using Fn = uint8_t (*)(uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glUnmapBufferOES", "glUnmapBuffer"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glUnmapBuffer", "glUnmapBufferOES", "GL_OES_mapbuffer", prefer_core));
     uint32_t target = t.get_reg(0);
     uint64_t key = mapped_buffer_key(target);
     MappedBuffer mb;
@@ -498,6 +720,8 @@ void hle_glUnmapBufferOES(GuestThread& t) {
     if (found && mb.guest_buf) guest_free(mb.guest_buf);
     t.ret_u32(res);
 }
+void hle_glUnmapBuffer(GuestThread& t) { do_glUnmapBuffer(t, true); }
+void hle_glUnmapBufferOES(GuestThread& t) { do_glUnmapBuffer(t, false); }
 
 void hle_glGetBufferPointervOES(GuestThread& t) {
     uint32_t target = t.get_reg(0);
@@ -512,210 +736,282 @@ void hle_glGetBufferPointervOES(GuestThread& t) {
     if (params_va) guest_write<uint32_t>(params_va, gbuf);
 }
 
-void hle_glRenderbufferStorageMultisampleEXT(GuestThread& t) {
+static void do_glRenderbufferStorageMultisample(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glRenderbufferStorageMultisampleEXT", "glRenderbufferStorageMultisample"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glRenderbufferStorageMultisample", "glRenderbufferStorageMultisampleEXT",
+        "GL_EXT_multisampled_render_to_texture", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)));
 }
+void hle_glRenderbufferStorageMultisample(GuestThread& t) { do_glRenderbufferStorageMultisample(t, true); }
+void hle_glRenderbufferStorageMultisampleEXT(GuestThread& t) { do_glRenderbufferStorageMultisample(t, false); }
 
 void hle_glFramebufferTexture2DMultisampleEXT(GuestThread& t) {
     using Fn = void (*)(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, int32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glFramebufferTexture2DMultisampleEXT"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, nullptr, "glFramebufferTexture2DMultisampleEXT",
+        "GL_EXT_multisampled_render_to_texture", false));
     if (fn) fn(t.get_reg(0), t.get_reg(1), t.get_reg(2), t.get_reg(3),
                static_cast<int32_t>(stack_arg_early(t, 0)), static_cast<int32_t>(stack_arg_early(t, 1)));
 }
 
-void hle_glBlitFramebufferEXT(GuestThread& t) {
+static void do_glBlitFramebuffer(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glBlitFramebufferEXT", "glBlitFramebuffer"));
+    static GlProcCache nv_cache;
+    static GlProcCache angle_cache;
+    ContextCaps caps = get_current_context_caps();
+    Fn fn = nullptr;
+    if (!prefer_core && context_has_ext(caps, "GL_NV_framebuffer_blit")) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            nv_cache, "glBlitFramebuffer", "glBlitFramebufferNV", "GL_NV_framebuffer_blit", false));
+    } else if (!prefer_core && context_has_ext(caps, "GL_ANGLE_framebuffer_blit")) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            angle_cache, "glBlitFramebuffer", "glBlitFramebufferANGLE", "GL_ANGLE_framebuffer_blit", false));
+    } else {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            nv_cache, "glBlitFramebuffer", "glBlitFramebufferNV", "GL_NV_framebuffer_blit", prefer_core));
+    }
     if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<int32_t>(t.get_reg(1)),
                static_cast<int32_t>(t.get_reg(2)), static_cast<int32_t>(t.get_reg(3)),
                static_cast<int32_t>(stack_arg_early(t, 0)), static_cast<int32_t>(stack_arg_early(t, 1)),
                static_cast<int32_t>(stack_arg_early(t, 2)), static_cast<int32_t>(stack_arg_early(t, 3)),
                stack_arg_early(t, 4), stack_arg_early(t, 5));
 }
+void hle_glBlitFramebuffer(GuestThread& t) { do_glBlitFramebuffer(t, true); }
+void hle_glBlitFramebufferEXT(GuestThread& t) { do_glBlitFramebuffer(t, false); }
 
-void hle_glTexImage3DOES(GuestThread& t) {
+static void do_glTexImage3D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glTexImage3DOES", "glTexImage3D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glTexImage3D", "glTexImage3DOES", "GL_OES_texture_3D", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)),
                static_cast<int32_t>(stack_arg_early(t, 1)), static_cast<int32_t>(stack_arg_early(t, 2)),
-               stack_arg_early(t, 3), stack_arg_early(t, 4), guest_to_host_const(stack_arg_early(t, 5)));
+               stack_arg_early(t, 3), stack_arg_early(t, 4),
+               resolve_pixel_ptr_const(stack_arg_early(t, 5), 0x88EFu));
 }
+void hle_glTexImage3D(GuestThread& t) { do_glTexImage3D(t, true); }
+void hle_glTexImage3DOES(GuestThread& t) { do_glTexImage3D(t, false); }
 
-void hle_glTexSubImage3DOES(GuestThread& t) {
+static void do_glTexSubImage3D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glTexSubImage3DOES", "glTexSubImage3D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glTexSubImage3D", "glTexSubImage3DOES", "GL_OES_texture_3D", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), static_cast<int32_t>(t.get_reg(2)),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)),
                static_cast<int32_t>(stack_arg_early(t, 1)), static_cast<int32_t>(stack_arg_early(t, 2)),
                static_cast<int32_t>(stack_arg_early(t, 3)), stack_arg_early(t, 4),
-               stack_arg_early(t, 5), guest_to_host_const(stack_arg_early(t, 6)));
+               stack_arg_early(t, 5), resolve_pixel_ptr_const(stack_arg_early(t, 6), 0x88EFu));
 }
+void hle_glTexSubImage3D(GuestThread& t) { do_glTexSubImage3D(t, true); }
+void hle_glTexSubImage3DOES(GuestThread& t) { do_glTexSubImage3D(t, false); }
 
-void hle_glCompressedTexImage3DOES(GuestThread& t) {
+static void do_glCompressedTexImage3D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glCompressedTexImage3DOES", "glCompressedTexImage3D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glCompressedTexImage3D", "glCompressedTexImage3DOES", "GL_OES_texture_3D", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)),
                static_cast<int32_t>(stack_arg_early(t, 1)), static_cast<int32_t>(stack_arg_early(t, 2)),
-               static_cast<int32_t>(stack_arg_early(t, 3)), guest_to_host_const(stack_arg_early(t, 4)));
+               static_cast<int32_t>(stack_arg_early(t, 3)),
+               resolve_pixel_ptr_const(stack_arg_early(t, 4), 0x88EFu));
 }
+void hle_glCompressedTexImage3D(GuestThread& t) { do_glCompressedTexImage3D(t, true); }
+void hle_glCompressedTexImage3DOES(GuestThread& t) { do_glCompressedTexImage3D(t, false); }
 
-void hle_glCompressedTexSubImage3DOES(GuestThread& t) {
+static void do_glCompressedTexSubImage3D(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, const void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glCompressedTexSubImage3DOES", "glCompressedTexSubImage3D"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DOES", "GL_OES_texture_3D", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), static_cast<int32_t>(t.get_reg(2)),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg_early(t, 0)),
                static_cast<int32_t>(stack_arg_early(t, 1)), static_cast<int32_t>(stack_arg_early(t, 2)),
                static_cast<int32_t>(stack_arg_early(t, 3)), stack_arg_early(t, 4),
-               static_cast<int32_t>(stack_arg_early(t, 5)), guest_to_host_const(stack_arg_early(t, 6)));
+               static_cast<int32_t>(stack_arg_early(t, 5)),
+               resolve_pixel_ptr_const(stack_arg_early(t, 6), 0x88EFu));
 }
+void hle_glCompressedTexSubImage3D(GuestThread& t) { do_glCompressedTexSubImage3D(t, true); }
+void hle_glCompressedTexSubImage3DOES(GuestThread& t) { do_glCompressedTexSubImage3D(t, false); }
 
-void hle_glDrawBuffers(GuestThread& t) {
+static void do_glDrawBuffers(GuestThread& t, bool prefer_core, bool prefer_nv) {
     using Fn = void (*)(int32_t, const uint32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glDrawBuffersNV", "glDrawBuffers"));
+    static GlProcCache ext_cache;
+    static GlProcCache nv_cache;
+    ContextCaps caps = get_current_context_caps();
+    Fn fn = nullptr;
+    if (prefer_core && caps.major_version >= 3) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            ext_cache, "glDrawBuffers", "glDrawBuffersEXT", "GL_EXT_draw_buffers", true));
+    } else if (prefer_nv && context_has_ext(caps, "GL_NV_draw_buffers")) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            nv_cache, "glDrawBuffers", "glDrawBuffersNV", "GL_NV_draw_buffers", false));
+    } else if (context_has_ext(caps, "GL_EXT_draw_buffers")) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            ext_cache, "glDrawBuffers", "glDrawBuffersEXT", "GL_EXT_draw_buffers", false));
+    } else if (context_has_ext(caps, "GL_NV_draw_buffers")) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            nv_cache, "glDrawBuffers", "glDrawBuffersNV", "GL_NV_draw_buffers", false));
+    } else if (caps.major_version >= 3) {
+        fn = reinterpret_cast<Fn>(resolve_gl_proc(
+            ext_cache, "glDrawBuffers", nullptr, nullptr, true));
+    }
     if (fn) fn(static_cast<int32_t>(t.get_reg(0)),
                static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(1))));
 }
+void hle_glDrawBuffers(GuestThread& t) { do_glDrawBuffers(t, true, false); }
+void hle_glDrawBuffersEXT(GuestThread& t) { do_glDrawBuffers(t, false, false); }
+void hle_glDrawBuffersNV(GuestThread& t) { do_glDrawBuffers(t, false, true); }
 
-void hle_glReadBuffer(GuestThread& t) {
+static void do_glReadBuffer(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glReadBufferNV", "glReadBuffer"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glReadBuffer", "glReadBufferNV", "GL_NV_read_buffer", prefer_core));
     if (fn) fn(t.get_reg(0));
 }
+void hle_glReadBuffer(GuestThread& t) { do_glReadBuffer(t, true); }
+void hle_glReadBufferNV(GuestThread& t) { do_glReadBuffer(t, false); }
 
-void hle_glGenQueriesEXT(GuestThread& t) {
+static void do_glGenQueries(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(int32_t, uint32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glGenQueriesEXT", "glGenQueries"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glGenQueries", "glGenQueriesEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<uint32_t*>(guest_to_host(t.get_reg(1))));
 }
-void hle_glDeleteQueriesEXT(GuestThread& t) {
+void hle_glGenQueries(GuestThread& t) { do_glGenQueries(t, true); }
+void hle_glGenQueriesEXT(GuestThread& t) { do_glGenQueries(t, false); }
+
+static void do_glDeleteQueries(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(int32_t, const uint32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glDeleteQueriesEXT", "glDeleteQueries"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glDeleteQueries", "glDeleteQueriesEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(1))));
 }
-void hle_glBeginQueryEXT(GuestThread& t) {
+void hle_glDeleteQueries(GuestThread& t) { do_glDeleteQueries(t, true); }
+void hle_glDeleteQueriesEXT(GuestThread& t) { do_glDeleteQueries(t, false); }
+
+static void do_glBeginQuery(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glBeginQueryEXT", "glBeginQuery"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glBeginQuery", "glBeginQueryEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(t.get_reg(0), t.get_reg(1));
 }
-void hle_glEndQueryEXT(GuestThread& t) {
+void hle_glBeginQuery(GuestThread& t) { do_glBeginQuery(t, true); }
+void hle_glBeginQueryEXT(GuestThread& t) { do_glBeginQuery(t, false); }
+
+static void do_glEndQuery(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glEndQueryEXT", "glEndQuery"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glEndQuery", "glEndQueryEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(t.get_reg(0));
 }
-void hle_glGetQueryObjectuivEXT(GuestThread& t) {
+void hle_glEndQuery(GuestThread& t) { do_glEndQuery(t, true); }
+void hle_glEndQueryEXT(GuestThread& t) { do_glEndQuery(t, false); }
+
+static void do_glGetQueryObjectuiv(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, uint32_t, uint32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glGetQueryObjectuivEXT", "glGetQueryObjectuiv"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glGetQueryObjectuiv", "glGetQueryObjectuivEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<uint32_t*>(guest_to_host(t.get_reg(2))));
 }
-void hle_glGetQueryivEXT(GuestThread& t) {
+void hle_glGetQueryObjectuiv(GuestThread& t) { do_glGetQueryObjectuiv(t, true); }
+void hle_glGetQueryObjectuivEXT(GuestThread& t) { do_glGetQueryObjectuiv(t, false); }
+
+static void do_glGetQueryiv(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, uint32_t, int32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glGetQueryivEXT", "glGetQueryiv"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glGetQueryiv", "glGetQueryivEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<int32_t*>(guest_to_host(t.get_reg(2))));
 }
-void hle_glIsQueryEXT(GuestThread& t) {
+void hle_glGetQueryiv(GuestThread& t) { do_glGetQueryiv(t, true); }
+void hle_glGetQueryivEXT(GuestThread& t) { do_glGetQueryiv(t, false); }
+
+static void do_glIsQuery(GuestThread& t, bool prefer_core) {
     using Fn = uint8_t (*)(uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glIsQueryEXT", "glIsQuery"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glIsQuery", "glIsQueryEXT", "GL_EXT_occlusion_query_boolean", prefer_core));
     t.ret_u32(fn ? fn(t.get_reg(0)) : 0);
 }
-void hle_glIsVertexArrayOES(GuestThread& t) {
-    using Fn = uint8_t (*)(uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glIsVertexArrayOES", "glIsVertexArray"));
-    t.ret_u32(fn ? fn(t.get_reg(0)) : 0);
-}
+void hle_glIsQuery(GuestThread& t) { do_glIsQuery(t, true); }
+void hle_glIsQueryEXT(GuestThread& t) { do_glIsQuery(t, false); }
+
 void hle_glGetStringi(GuestThread& t) {
     using Fn = const char* (*)(uint32_t, uint32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glGetStringi"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(cache, "glGetStringi", nullptr, nullptr, true));
     const char* s = fn ? fn(t.get_reg(0), t.get_reg(1)) : nullptr;
     t.ret_u32(guest_intern_string(s));
 }
 
 void hle_eglCreateSyncKHR(GuestThread& t) {
     using Fn = void* (*)(void*, uint32_t, const int32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("eglCreateSyncKHR"));
+    static auto fn = reinterpret_cast<Fn>(lookup_ext_proc("eglCreateSyncKHR"));
     void* s = fn ? fn(lookup_egl_ptr(t.get_reg(0)), t.get_reg(1),
                       static_cast<const int32_t*>(guest_to_host_const(t.get_reg(2)))) : nullptr;
     t.ret_u32(intern_egl_ptr(s));
 }
 void hle_eglDestroySyncKHR(GuestThread& t) {
     using Fn = uint32_t (*)(void*, void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("eglDestroySyncKHR"));
+    static auto fn = reinterpret_cast<Fn>(lookup_ext_proc("eglDestroySyncKHR"));
     t.ret_u32(fn ? fn(lookup_egl_ptr(t.get_reg(0)), lookup_egl_ptr(t.get_reg(1))) : 0);
 }
 void hle_eglClientWaitSyncKHR(GuestThread& t) {
     using Fn = int32_t (*)(void*, void*, int32_t, uint64_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("eglClientWaitSyncKHR"));
+    static auto fn = reinterpret_cast<Fn>(lookup_ext_proc("eglClientWaitSyncKHR"));
     uint64_t timeout = guest_read<uint64_t>(t.get_sp());
     t.ret_s32(fn ? fn(lookup_egl_ptr(t.get_reg(0)), lookup_egl_ptr(t.get_reg(1)),
                       static_cast<int32_t>(t.get_reg(2)), timeout) : 0);
 }
 void hle_eglGetSyncAttribKHR(GuestThread& t) {
     using Fn = uint32_t (*)(void*, void*, int32_t, int32_t*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("eglGetSyncAttribKHR"));
+    static auto fn = reinterpret_cast<Fn>(lookup_ext_proc("eglGetSyncAttribKHR"));
     t.ret_u32(fn ? fn(lookup_egl_ptr(t.get_reg(0)), lookup_egl_ptr(t.get_reg(1)),
                       static_cast<int32_t>(t.get_reg(2)), static_cast<int32_t*>(guest_to_host(t.get_reg(3)))) : 0);
 }
 
-void hle_glGetProgramBinaryOES(GuestThread& t) {
+static void do_glGetProgramBinary(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, int32_t, int32_t*, uint32_t*, void*);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glGetProgramBinaryOES", "glGetProgramBinary"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glGetProgramBinary", "glGetProgramBinaryOES", "GL_OES_get_program_binary", prefer_core));
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)),
                static_cast<int32_t*>(guest_to_host(t.get_reg(2))),
                static_cast<uint32_t*>(guest_to_host(t.get_reg(3))),
                guest_to_host(stack_arg_early(t, 0)));
 }
+void hle_glGetProgramBinary(GuestThread& t) { do_glGetProgramBinary(t, true); }
+void hle_glGetProgramBinaryOES(GuestThread& t) { do_glGetProgramBinary(t, false); }
 
-void hle_glProgramBinaryOES(GuestThread& t) {
+static void do_glProgramBinary(GuestThread& t, bool prefer_core) {
     using Fn = void (*)(uint32_t, uint32_t, const void*, int32_t);
-    static auto fn = reinterpret_cast<Fn>(get_ext_proc("glProgramBinaryOES", "glProgramBinary"));
+    static GlProcCache cache;
+    auto fn = reinterpret_cast<Fn>(resolve_gl_proc(
+        cache, "glProgramBinary", "glProgramBinaryOES", "GL_OES_get_program_binary", prefer_core));
     if (fn) fn(t.get_reg(0), t.get_reg(1),
                guest_to_host_const(t.get_reg(2)), static_cast<int32_t>(t.get_reg(3)));
 }
+void hle_glProgramBinary(GuestThread& t) { do_glProgramBinary(t, true); }
+void hle_glProgramBinaryOES(GuestThread& t) { do_glProgramBinary(t, false); }
 
 void hle_eglGetProcAddress(GuestThread& t) {
     const char* name = guest_str(t.get_reg(0));
     if (!name) { t.ret_u32(0); return; }
     uint32_t thunk = find_hle_thunk(name);
     if (thunk) { t.ret_u32(thunk); return; }
-
-#define EXT(sym, fn) if (std::strcmp(name, sym) == 0) { t.ret_u32(register_hle_function(name, fn)); return; }
-    EXT("glDiscardFramebufferEXT", hle_glDiscardFramebufferEXT)
-    EXT("glGenVertexArraysOES", hle_glGenVertexArraysOES)
-    EXT("glBindVertexArrayOES", hle_glBindVertexArrayOES)
-    EXT("glDeleteVertexArraysOES", hle_glDeleteVertexArraysOES)
-    EXT("glTexStorage2DEXT", hle_glTexStorage2DEXT)
-    EXT("glTexStorage3DEXT", hle_glTexStorage3DEXT)
-    EXT("glMapBufferOES", hle_glMapBufferOES)
-    EXT("glMapBufferRangeEXT", hle_glMapBufferRangeEXT)
-    EXT("glFlushMappedBufferRangeEXT", hle_glFlushMappedBufferRangeEXT)
-    EXT("glUnmapBufferOES", hle_glUnmapBufferOES)
-    EXT("glGetBufferPointervOES", hle_glGetBufferPointervOES)
-    EXT("glGetProgramBinaryOES", hle_glGetProgramBinaryOES)
-    EXT("glProgramBinaryOES", hle_glProgramBinaryOES)
-    EXT("glRenderbufferStorageMultisampleEXT", hle_glRenderbufferStorageMultisampleEXT)
-    EXT("glFramebufferTexture2DMultisampleEXT", hle_glFramebufferTexture2DMultisampleEXT)
-    EXT("glBlitFramebufferEXT", hle_glBlitFramebufferEXT)
-    EXT("glTexImage3DOES", hle_glTexImage3DOES)
-    EXT("glTexSubImage3DOES", hle_glTexSubImage3DOES)
-    EXT("glCompressedTexImage3DOES", hle_glCompressedTexImage3DOES)
-    EXT("glCompressedTexSubImage3DOES", hle_glCompressedTexSubImage3DOES)
-    EXT("glDrawBuffersNV", hle_glDrawBuffers)
-    EXT("glDrawBuffersARB", hle_glDrawBuffers)
-    EXT("glReadBufferNV", hle_glReadBuffer)
-    EXT("glGenQueriesEXT", hle_glGenQueriesEXT)
-    EXT("glDeleteQueriesEXT", hle_glDeleteQueriesEXT)
-    EXT("glBeginQueryEXT", hle_glBeginQueryEXT)
-    EXT("glEndQueryEXT", hle_glEndQueryEXT)
-    EXT("glGetQueryObjectuivEXT", hle_glGetQueryObjectuivEXT)
-    EXT("eglCreateSyncKHR", hle_eglCreateSyncKHR)
-    EXT("eglDestroySyncKHR", hle_eglDestroySyncKHR)
-    EXT("eglClientWaitSyncKHR", hle_eglClientWaitSyncKHR)
-    EXT("eglGetSyncAttribKHR", hle_eglGetSyncAttribKHR)
-#undef EXT
 
     LOGI("eglGetProcAddress(%s) -> 0", name);
     t.ret_u32(0);
@@ -777,7 +1073,27 @@ GL_VOID4(glBlendFuncSeparate, uint32_t, uint32_t, uint32_t, uint32_t)
 GL_VOID1(glClear, uint32_t)
 GL_VOID1(glClearStencil, int32_t)
 GL_VOID4(glColorMask, uint8_t, uint8_t, uint8_t, uint8_t)
-GL_VOID1(glCompileShader, uint32_t)
+static void hle_glCompileShader(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    using GetShaderIv = void (*)(uint32_t, uint32_t, int32_t*);
+    using GetLog = void (*)(uint32_t, int32_t, int32_t*, char*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl("glCompileShader"));
+    static auto get_iv = reinterpret_cast<GetShaderIv>(sym_gl("glGetShaderiv"));
+    static auto get_log = reinterpret_cast<GetLog>(sym_gl("glGetShaderInfoLog"));
+    uint32_t shader = t.get_reg(0);
+    if (!fn) return;
+    fn(shader);
+    if (get_iv) {
+        int32_t ok = 1;
+        get_iv(shader, 0x8B81u /* GL_COMPILE_STATUS */, &ok);
+        if (!ok) {
+            char log_buf[512]{};
+            int32_t len = 0;
+            if (get_log) get_log(shader, sizeof(log_buf) - 1, &len, log_buf);
+            LOGE("glCompileShader(%u) FAILED: %s", shader, log_buf);
+        }
+    }
+}
 GL_VOID1(glCullFace, uint32_t)
 GL_VOID2(glDetachShader, uint32_t, uint32_t)
 GL_VOID1(glDeleteProgram, uint32_t)
@@ -795,7 +1111,27 @@ GL_VOID4(glFramebufferRenderbuffer, uint32_t, uint32_t, uint32_t, uint32_t)
 GL_VOID1(glFrontFace, uint32_t)
 GL_VOID1(glGenerateMipmap, uint32_t)
 GL_VOID2(glHint, uint32_t, uint32_t)
-GL_VOID1(glLinkProgram, uint32_t)
+static void hle_glLinkProgram(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    using GetProgIv = void (*)(uint32_t, uint32_t, int32_t*);
+    using GetLog = void (*)(uint32_t, int32_t, int32_t*, char*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl("glLinkProgram"));
+    static auto get_iv = reinterpret_cast<GetProgIv>(sym_gl("glGetProgramiv"));
+    static auto get_log = reinterpret_cast<GetLog>(sym_gl("glGetProgramInfoLog"));
+    uint32_t prog = t.get_reg(0);
+    if (!fn) return;
+    fn(prog);
+    if (get_iv) {
+        int32_t ok = 1;
+        get_iv(prog, 0x8B82u /* GL_LINK_STATUS */, &ok);
+        if (!ok) {
+            char log_buf[512]{};
+            int32_t len = 0;
+            if (get_log) get_log(prog, sizeof(log_buf) - 1, &len, log_buf);
+            LOGE("glLinkProgram(%u) FAILED: %s", prog, log_buf);
+        }
+    }
+}
 GL_VOID2(glPixelStorei, uint32_t, int32_t)
 GL_VOID0(glReleaseShaderCompiler)
 GL_VOID4(glRenderbufferStorage, uint32_t, uint32_t, int32_t, int32_t)
@@ -1086,13 +1422,14 @@ static void hle_glDeleteBuffers(GuestThread& t) {
     static auto fn = reinterpret_cast<Fn>(sym_gl("glDeleteBuffers"));
     int32_t n = static_cast<int32_t>(t.get_reg(0));
     const uint32_t* ids = static_cast<const uint32_t*>(guest_to_host_const(t.get_reg(1)));
+    void* ctx = current_egl_context();
     if (n > 0 && ids) {
         std::lock_guard<std::mutex> lock(g_map_mutex);
         for (int32_t i = 0; i < n; ++i) {
             uint32_t bid = ids[i];
             if (!bid) continue;
             for (auto it = g_mapped_buffers.begin(); it != g_mapped_buffers.end(); ) {
-                if (static_cast<uint32_t>(it->first & 0xFFFFFFFFu) == bid) {
+                if (it->second.ctx == ctx && it->second.buf_id == bid) {
                     if (it->second.guest_buf) guest_free(it->second.guest_buf);
                     it = g_mapped_buffers.erase(it);
                 } else {
@@ -1177,19 +1514,23 @@ static void hle_glGetString(GuestThread& t) {
     using Fn = const char* (*)(uint32_t);
     static auto fn = reinterpret_cast<Fn>(sym_gl("glGetString"));
     uint32_t name = t.get_reg(0);
-    {
-        std::lock_guard<std::mutex> lock(g_glstr_mutex);
-        auto it = g_glstr_cache.find(name);
-        if (it != g_glstr_cache.end()) {
-            t.ret_u32(it->second);
-            return;
+    void* ctx = current_egl_context();
+    if (ctx) {
+        std::lock_guard<std::mutex> lock(g_ctx_caps_mutex);
+        auto it = g_ctx_caps.find(ctx);
+        if (it != g_ctx_caps.end()) {
+            auto sit = it->second.interned_strings.find(name);
+            if (sit != it->second.interned_strings.end()) {
+                t.ret_u32(sit->second);
+                return;
+            }
         }
     }
     const char* s = fn ? fn(name) : nullptr;
     uint32_t gs = guest_intern_string(s);
-    if (gs) {
-        std::lock_guard<std::mutex> lock(g_glstr_mutex);
-        g_glstr_cache[name] = gs;
+    if (gs && ctx) {
+        std::lock_guard<std::mutex> lock(g_ctx_caps_mutex);
+        g_ctx_caps[ctx].interned_strings[name] = gs;
     }
     t.ret_u32(gs);
 }
@@ -1252,7 +1593,7 @@ static void hle_glTexImage2D(GuestThread& t) {
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), static_cast<int32_t>(t.get_reg(2)),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg(t, 0)),
                static_cast<int32_t>(stack_arg(t, 1)), stack_arg(t, 2), stack_arg(t, 3),
-               guest_to_host_const(stack_arg(t, 4)));
+               resolve_pixel_ptr_const(stack_arg(t, 4), 0x88EFu));
 }
 
 static void hle_glTexSubImage2D(GuestThread& t) {
@@ -1261,7 +1602,7 @@ static void hle_glTexSubImage2D(GuestThread& t) {
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), static_cast<int32_t>(t.get_reg(2)),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg(t, 0)),
                static_cast<int32_t>(stack_arg(t, 1)), stack_arg(t, 2), stack_arg(t, 3),
-               guest_to_host_const(stack_arg(t, 4)));
+               resolve_pixel_ptr_const(stack_arg(t, 4), 0x88EFu));
 }
 
 static void hle_glCompressedTexImage2D(GuestThread& t) {
@@ -1270,7 +1611,7 @@ static void hle_glCompressedTexImage2D(GuestThread& t) {
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), t.get_reg(2),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg(t, 0)),
                static_cast<int32_t>(stack_arg(t, 1)), static_cast<int32_t>(stack_arg(t, 2)),
-               guest_to_host_const(stack_arg(t, 3)));
+               resolve_pixel_ptr_const(stack_arg(t, 3), 0x88EFu));
 }
 
 static void hle_glCompressedTexSubImage2D(GuestThread& t) {
@@ -1279,7 +1620,7 @@ static void hle_glCompressedTexSubImage2D(GuestThread& t) {
     if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), static_cast<int32_t>(t.get_reg(2)),
                static_cast<int32_t>(t.get_reg(3)), static_cast<int32_t>(stack_arg(t, 0)),
                static_cast<int32_t>(stack_arg(t, 1)), stack_arg(t, 2),
-               static_cast<int32_t>(stack_arg(t, 3)), guest_to_host_const(stack_arg(t, 4)));
+               static_cast<int32_t>(stack_arg(t, 3)), resolve_pixel_ptr_const(stack_arg(t, 4), 0x88EFu));
 }
 
 static void hle_glCopyTexSubImage2D(GuestThread& t) {
@@ -1296,7 +1637,7 @@ static void hle_glReadPixels(GuestThread& t) {
     static auto fn = reinterpret_cast<Fn>(sym_gl("glReadPixels"));
     if (fn) fn(static_cast<int32_t>(t.get_reg(0)), static_cast<int32_t>(t.get_reg(1)),
                static_cast<int32_t>(t.get_reg(2)), static_cast<int32_t>(t.get_reg(3)),
-               stack_arg(t, 0), stack_arg(t, 1), guest_to_host(stack_arg(t, 2)));
+               stack_arg(t, 0), stack_arg(t, 1), resolve_pixel_ptr_mut(stack_arg(t, 2), 0x88EDu));
 }
 
 #define GL_UNIFORM_V(name, elem_t) \
@@ -1519,56 +1860,62 @@ void register_hle_gles() {
     REG(glVertexAttribPointer);
     REG(glViewport);
 
-    // Core GLES 3.0 & EXT/OES aliases
-    register_hle_function("glMapBufferRange", hle_glMapBufferRangeEXT);
-    register_hle_function("glUnmapBuffer", hle_glUnmapBufferOES);
-    register_hle_function("glFlushMappedBufferRange", hle_glFlushMappedBufferRangeEXT);
+    // Core GLES 3.0 & EXT/OES aliases (context-aware resolution)
+    REG(glMapBufferRange);
+    REG(glUnmapBuffer);
+    REG(glFlushMappedBufferRange);
     register_hle_function("glGetBufferPointerv", hle_glGetBufferPointervOES);
-    register_hle_function("glDrawBuffers", hle_glDrawBuffers);
-    register_hle_function("glDrawBuffersNV", hle_glDrawBuffers);
-    register_hle_function("glDrawBuffersARB", hle_glDrawBuffers);
-    register_hle_function("glReadBuffer", hle_glReadBuffer);
-    register_hle_function("glReadBufferNV", hle_glReadBuffer);
-    register_hle_function("glGenQueries", hle_glGenQueriesEXT);
+    REG(glDrawBuffers);
+    REG(glDrawBuffersEXT);
+    REG(glDrawBuffersNV);
+    register_hle_function("glDrawBuffersARB", hle_glDrawBuffersEXT);
+    REG(glReadBuffer);
+    REG(glReadBufferNV);
+    REG(glGenQueries);
     REG(glGenQueriesEXT);
-    register_hle_function("glDeleteQueries", hle_glDeleteQueriesEXT);
+    REG(glDeleteQueries);
     REG(glDeleteQueriesEXT);
-    register_hle_function("glBeginQuery", hle_glBeginQueryEXT);
+    REG(glBeginQuery);
     REG(glBeginQueryEXT);
-    register_hle_function("glEndQuery", hle_glEndQueryEXT);
+    REG(glEndQuery);
     REG(glEndQueryEXT);
-    register_hle_function("glGetQueryObjectuiv", hle_glGetQueryObjectuivEXT);
+    REG(glGetQueryObjectuiv);
     REG(glGetQueryObjectuivEXT);
-    register_hle_function("glGetQueryiv", hle_glGetQueryivEXT);
+    REG(glGetQueryiv);
     REG(glGetQueryivEXT);
-    register_hle_function("glIsQuery", hle_glIsQueryEXT);
+    REG(glIsQuery);
     REG(glIsQueryEXT);
-    register_hle_function("glGenVertexArrays", hle_glGenVertexArraysOES);
-    register_hle_function("glBindVertexArray", hle_glBindVertexArrayOES);
-    register_hle_function("glDeleteVertexArrays", hle_glDeleteVertexArraysOES);
-    register_hle_function("glIsVertexArray", hle_glIsVertexArrayOES);
+    REG(glGenVertexArrays);
+    REG(glBindVertexArray);
+    REG(glDeleteVertexArrays);
+    REG(glIsVertexArray);
     REG(glIsVertexArrayOES);
-    register_hle_function("glTexStorage2D", hle_glTexStorage2DEXT);
+    REG(glTexStorage2D);
     REG(glTexStorage2DEXT);
-    register_hle_function("glTexStorage3D", hle_glTexStorage3DEXT);
+    REG(glTexStorage3D);
     REG(glTexStorage3DEXT);
-    register_hle_function("glRenderbufferStorageMultisample", hle_glRenderbufferStorageMultisampleEXT);
+    REG(glRenderbufferStorageMultisample);
     REG(glRenderbufferStorageMultisampleEXT);
     REG(glFramebufferTexture2DMultisampleEXT);
-    register_hle_function("glBlitFramebuffer", hle_glBlitFramebufferEXT);
+    REG(glBlitFramebuffer);
     REG(glBlitFramebufferEXT);
-    register_hle_function("glInvalidateFramebuffer", hle_glDiscardFramebufferEXT);
-    register_hle_function("glTexImage3D", hle_glTexImage3DOES);
+    register_hle_function("glBlitFramebufferNV", hle_glBlitFramebufferEXT);
+    REG(glInvalidateFramebuffer);
+    REG(glTexImage3D);
     REG(glTexImage3DOES);
-    register_hle_function("glTexSubImage3D", hle_glTexSubImage3DOES);
+    REG(glTexSubImage3D);
     REG(glTexSubImage3DOES);
-    register_hle_function("glCompressedTexImage3D", hle_glCompressedTexImage3DOES);
+    REG(glCompressedTexImage3D);
     REG(glCompressedTexImage3DOES);
-    register_hle_function("glCompressedTexSubImage3D", hle_glCompressedTexSubImage3DOES);
+    REG(glCompressedTexSubImage3D);
     REG(glCompressedTexSubImage3DOES);
-    register_hle_function("glGetProgramBinary", hle_glGetProgramBinaryOES);
-    register_hle_function("glProgramBinary", hle_glProgramBinaryOES);
+    REG(glGetProgramBinary);
+    REG(glProgramBinary);
     REG(glGetStringi);
+    REG(eglCreateSyncKHR);
+    REG(eglDestroySyncKHR);
+    REG(eglClientWaitSyncKHR);
+    REG(eglGetSyncAttribKHR);
 #undef REG
 }
 

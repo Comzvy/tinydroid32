@@ -324,7 +324,10 @@ static int guest_vsnprintf_core(char* out, size_t out_sz, const char* fmt, Aapcs
             spec[si++] = *fmt++;
             if (*fmt == 'l') { spec[si++] = *fmt++; len_mod = 4; }
             else len_mod = 3;
-        } else if (*fmt == 'z' || *fmt == 'j' || *fmt == 't') {
+        } else if (*fmt == 'j') {
+            spec[si++] = *fmt++;
+            len_mod = 4; // intmax_t / uintmax_t is 64-bit on ARM32
+        } else if (*fmt == 'z' || *fmt == 't') {
             spec[si++] = *fmt++;
             len_mod = 3;
         }
@@ -362,6 +365,17 @@ static int guest_vsnprintf_core(char* out, size_t out_sz, const char* fmt, Aapcs
         } else if (len_mod == 4) {
             uint64_t v = va.next_u64();
             int n = std::snprintf(tmp, sizeof(tmp), spec, v);
+            if (n > 0) emit(tmp, static_cast<size_t>(n));
+        } else if (len_mod == 3) {
+            uint32_t raw = va.next_u32();
+            int n = 0;
+            if (conv == 'd' || conv == 'i') {
+                n = std::snprintf(tmp, sizeof(tmp), spec, static_cast<long>(static_cast<int32_t>(raw)));
+            } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+                n = std::snprintf(tmp, sizeof(tmp), spec, static_cast<unsigned long>(raw));
+            } else {
+                n = std::snprintf(tmp, sizeof(tmp), spec, raw);
+            }
             if (n > 0) emit(tmp, static_cast<size_t>(n));
         } else {
             uint32_t v = va.next_u32();

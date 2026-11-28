@@ -1199,7 +1199,17 @@ void hle_utimes(GuestThread& t) {
     t.ret_s32(r);
 }
 void hle_pipe(GuestThread& t) { int r = pipe(static_cast<int*>(guest_to_host(t.get_reg(0)))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
-void hle_poll(GuestThread& t) { int r = poll(static_cast<struct pollfd*>(guest_to_host(t.get_reg(0))), t.get_reg(1), static_cast<int>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_poll(GuestThread& t) {
+    int r = poll(static_cast<struct pollfd*>(guest_to_host(t.get_reg(0))), t.get_reg(1), static_cast<int>(t.get_reg(2)));
+    if (r < 0) {
+        int err = errno;
+        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+    } else if (t.has_pending_unmasked_signals()) {
+        t.deliver_pending_signals(0, false);
+    }
+    t.ret_s32(r);
+}
 void hle_select(GuestThread& t) {
     struct timeval tv{};
     if (guest_read<uint32_t>(t.get_sp())) {
@@ -1211,7 +1221,13 @@ void hle_select(GuestThread& t) {
                    static_cast<fd_set*>(guest_to_host(t.get_reg(2))),
                    static_cast<fd_set*>(guest_to_host(t.get_reg(3))),
                    guest_read<uint32_t>(t.get_sp()) ? &tv : nullptr);
-    if (r < 0) set_guest_errno(t, errno);
+    if (r < 0) {
+        int err = errno;
+        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+    } else if (t.has_pending_unmasked_signals()) {
+        t.deliver_pending_signals(0, false);
+    }
     t.ret_s32(r);
 }
 void hle_epoll_create(GuestThread& t) { int r = epoll_create(static_cast<int>(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
@@ -1396,15 +1412,35 @@ void hle_nanosleep(GuestThread& t) {
     BionicTimespec32 req = guest_read<BionicTimespec32>(t.get_reg(0));
     struct timespec hreq{req.tv_sec, req.tv_nsec}, hrem{};
     int r = nanosleep(&hreq, t.get_reg(1) ? &hrem : nullptr);
-    if (r < 0) set_guest_errno(t, errno);
+    if (r < 0) {
+        int err = errno;
+        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+    } else if (t.has_pending_unmasked_signals()) {
+        t.deliver_pending_signals(0, false);
+    }
     if (t.get_reg(1)) {
         BionicTimespec32 grem{static_cast<int32_t>(hrem.tv_sec), static_cast<int32_t>(hrem.tv_nsec)};
         guest_write(t.get_reg(1), grem);
     }
     t.ret_s32(r);
 }
-void hle_usleep(GuestThread& t) { int r = usleep(t.get_reg(0)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
-void hle_sleep(GuestThread& t) { t.ret_u32(sleep(t.get_reg(0))); }
+void hle_usleep(GuestThread& t) {
+    int r = usleep(t.get_reg(0));
+    if (r < 0) {
+        int err = errno;
+        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+    } else if (t.has_pending_unmasked_signals()) {
+        t.deliver_pending_signals(0, false);
+    }
+    t.ret_s32(r);
+}
+void hle_sleep(GuestThread& t) {
+    unsigned int r = sleep(t.get_reg(0));
+    if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+    t.ret_u32(r);
+}
 
 void hle_getenv(GuestThread& t) {
     const char* v = std::getenv(guest_str(t.get_reg(0)));
@@ -2082,7 +2118,36 @@ void hle_pthread_mutex_destroy(GuestThread& t) {
     delete m;
     t.ret_s32(r);
 }
-void hle_pthread_mutex_lock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_lock(m) : EINVAL); }
+static struct timespec realtime_plus_ms(int ms) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += static_cast<long>(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+static bool ts_earlier(const struct timespec& a, const struct timespec& b) {
+    return (a.tv_sec < b.tv_sec) || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
+
+void hle_pthread_mutex_lock(GuestThread& t) {
+    pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0));
+    if (!m) { t.ret_s32(EINVAL); return; }
+    if (pthread_mutex_trylock(m) == 0) { t.ret_s32(0); return; }
+    while (true) {
+        struct timespec slice = realtime_plus_ms(10);
+        int r = pthread_mutex_timedlock(m, &slice);
+        if (r == ETIMEDOUT) {
+            if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+            continue;
+        }
+        t.ret_s32(r);
+        return;
+    }
+}
 void hle_pthread_mutex_trylock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_trylock(m) : EINVAL); }
 void hle_pthread_mutex_unlock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_unlock(m) : EINVAL); }
 
@@ -2117,7 +2182,26 @@ void hle_pthread_cond_broadcast(GuestThread& t) { pthread_cond_t* c = get_or_ini
 void hle_pthread_cond_wait(GuestThread& t) {
     pthread_cond_t* c = get_or_init_cond(t.get_reg(0));
     pthread_mutex_t* m = get_or_init_mutex(t.get_reg(1));
-    t.ret_s32((c && m) ? pthread_cond_wait(c, m) : EINVAL);
+    if (!c || !m) { t.ret_s32(EINVAL); return; }
+    while (true) {
+        struct timespec slice = realtime_plus_ms(10);
+        int r = pthread_cond_timedwait(c, m, &slice);
+        if (r == ETIMEDOUT) {
+            if (t.has_pending_unmasked_signals()) {
+                pthread_mutex_unlock(m);
+                t.deliver_pending_signals(0, false);
+                pthread_mutex_lock(m);
+            }
+            continue;
+        }
+        if (t.has_pending_unmasked_signals()) {
+            pthread_mutex_unlock(m);
+            t.deliver_pending_signals(0, false);
+            pthread_mutex_lock(m);
+        }
+        t.ret_s32(r);
+        return;
+    }
 }
 void hle_pthread_cond_timedwait(GuestThread& t) {
     pthread_cond_t* c = get_or_init_cond(t.get_reg(0));
@@ -2127,8 +2211,29 @@ void hle_pthread_cond_timedwait(GuestThread& t) {
         t.ret_s32(EINVAL);
         return;
     }
+    if (!c || !m) { t.ret_s32(EINVAL); return; }
     struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
-    t.ret_s32((c && m) ? pthread_cond_timedwait(c, m, &ts) : EINVAL);
+    while (true) {
+        struct timespec slice = realtime_plus_ms(10);
+        bool capped = ts_earlier(slice, ts);
+        struct timespec wait_ts = capped ? slice : ts;
+        int r = pthread_cond_timedwait(c, m, &wait_ts);
+        if (r == ETIMEDOUT && capped) {
+            if (t.has_pending_unmasked_signals()) {
+                pthread_mutex_unlock(m);
+                t.deliver_pending_signals(0, false);
+                pthread_mutex_lock(m);
+            }
+            continue;
+        }
+        if (t.has_pending_unmasked_signals()) {
+            pthread_mutex_unlock(m);
+            t.deliver_pending_signals(0, false);
+            pthread_mutex_lock(m);
+        }
+        t.ret_s32(r);
+        return;
+    }
 }
 
 void hle_pthread_attr_init(GuestThread& t) {
@@ -2392,7 +2497,13 @@ void hle_sem_timedwait(GuestThread& t) {
     BionicTimespec32 ts32 = guest_read<BionicTimespec32>(t.get_reg(1));
     struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
     int r = s ? sem_timedwait(s, &ts) : -1;
-    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    if (r < 0) {
+        int err = s ? errno : EINVAL;
+        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+    } else if (t.has_pending_unmasked_signals()) {
+        t.deliver_pending_signals(0, false);
+    }
     t.ret_s32(r);
 }
 void hle_sem_post(GuestThread& t) {
@@ -2655,7 +2766,14 @@ void hle_setpriority(GuestThread& t) {
 void hle_getdtablesize(GuestThread& t) { t.ret_s32(1024); }
 void hle_isatty(GuestThread& t) { t.ret_s32(isatty(static_cast<int>(t.get_reg(0)))); }
 void hle_prctl(GuestThread& t) {
-    int r = prctl(static_cast<int>(t.get_reg(0)), t.get_reg(1), t.get_reg(2), t.get_reg(3), 0);
+    int opt = static_cast<int>(t.get_reg(0));
+    unsigned long a2 = t.get_reg(1);
+    if (opt == 15 /* PR_SET_NAME */) {
+        a2 = reinterpret_cast<unsigned long>(guest_str(t.get_reg(1)));
+    } else if (opt == 16 /* PR_GET_NAME */) {
+        a2 = reinterpret_cast<unsigned long>(guest_to_host(t.get_reg(1)));
+    }
+    int r = prctl(opt, a2, t.get_reg(2), t.get_reg(3), 0);
     if (r < 0) set_guest_errno(t, errno);
     t.ret_s32(r);
 }

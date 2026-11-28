@@ -110,6 +110,7 @@ public:
     pid_t    os_tid() const { return os_tid_; }
 
     void sync_jit_cache();
+    bool has_pending_unmasked_signals() const;
     void deliver_pending_signals(uint32_t mask_override, bool use_override);
     int  sigsuspend_wait(uint32_t temp_mask);
     uint32_t swap_sig_mask(int how, uint32_t new_set, bool has_new);
@@ -130,7 +131,7 @@ private:
     uint32_t sig_mask_ = 0;
     std::mutex sig_mtx_;
     std::condition_variable sig_cv_;
-    bool in_signal_delivery_ = false;
+    int signal_depth_ = 0;
     uint64_t last_inval_epoch_ = 0;
 
     friend struct Impl;

@@ -522,13 +522,24 @@ void GuestThread::sync_jit_cache() {
     }
 }
 
+bool GuestThread::has_pending_unmasked_signals() const {
+    uint64_t pend = pending_signals_.load(std::memory_order_acquire);
+    if (pend == 0) return false;
+    for (int sig = 1; sig <= 64; ++sig) {
+        if ((pend & (1ULL << sig)) == 0) continue;
+        if (sig <= 32 && (sig_mask_ & (1u << (sig - 1))) != 0) continue;
+        return true;
+    }
+    return false;
+}
+
 void GuestThread::deliver_pending_signals(uint32_t mask_override, bool use_override) {
-    if (in_signal_delivery_) return;
+    if (signal_depth_ >= 8) return;
     uint64_t pend = pending_signals_.load(std::memory_order_acquire);
     if (pend == 0) return;
 
     uint32_t eff_mask = use_override ? mask_override : sig_mask_;
-    in_signal_delivery_ = true;
+    ++signal_depth_;
 
     for (int sig = 1; sig <= 64; ++sig) {
         uint64_t bit = 1ULL << sig;
@@ -565,12 +576,21 @@ void GuestThread::deliver_pending_signals(uint32_t mask_override, bool use_overr
             sig_mask_ |= (1u << (sig - 1));
         }
 
+        uint32_t saved_sp = 0;
+        bool pushed_frame = (impl_->active_jit != nullptr && uc_va >= GUEST_THREAD_BASE);
+        if (pushed_frame) {
+            saved_sp = impl_->active_jit->Regs()[13];
+            impl_->active_jit->Regs()[13] = uc_va;
+        }
         uint32_t regs[4] = {static_cast<uint32_t>(sig), si_va, uc_va, 0};
         CallGuest(act.handler_va, regs);
+        if (pushed_frame && impl_->active_jit) {
+            impl_->active_jit->Regs()[13] = saved_sp;
+        }
         sig_mask_ = saved_mask;
     }
 
-    in_signal_delivery_ = false;
+    --signal_depth_;
 }
 
 int GuestThread::sigsuspend_wait(uint32_t temp_mask) {

@@ -5,6 +5,7 @@ Bridges any 32-bit armeabi-v7a or armeabi APK to run on 64-bit-only Android via 
 """
 import argparse
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,59 @@ def ensure_keystore(keystore_path: str):
             "-keypass", "tinydroid32",
             "-dname", "CN=TinyDroid32, OU=Emulator, O=TinyDroid32, L=ID, S=ID, C=ID",
         ], check=True)
+
+
+def patch_manifest_target_sdk(axml: bytes, min_target_sdk: int = 24) -> bytes:
+    if len(axml) < 8:
+        return axml
+    ftype, fhdr, _ = struct.unpack_from("<HHI", axml, 0)
+    if ftype != 0x0003 or fhdr != 8:
+        return axml
+
+    res_ids = []
+    target_off = -1
+    target_val = 0
+    min_off = -1
+    min_val = 0
+
+    pos = 8
+    while pos + 8 <= len(axml):
+        ctype, hsz, csz = struct.unpack_from("<HHI", axml, pos)
+        if csz < 8 or pos + csz > len(axml):
+            break
+        if ctype == 0x0180:
+            cnt = (csz - hsz) // 4
+            if cnt > 0 and pos + hsz + cnt * 4 <= len(axml):
+                res_ids = list(struct.unpack_from(f"<{cnt}I", axml, pos + hsz))
+        elif ctype == 0x0102 and pos + hsz + 14 <= len(axml):
+            attr_start, attr_sz, attr_cnt = struct.unpack_from("<HHH", axml, pos + hsz + 8)
+            a_base = pos + hsz + attr_start
+            for i in range(attr_cnt):
+                a_off = a_base + i * attr_sz
+                if a_off + 20 > pos + csz or attr_sz < 20:
+                    break
+                _, name_idx, _, _, _, dtype, data = struct.unpack_from("<iiiHBBI", axml, a_off)
+                if 0 <= name_idx < len(res_ids) and dtype in (0x10, 0x11):
+                    rid = res_ids[name_idx]
+                    if rid == 0x01010270:
+                        target_off = a_off + 16
+                        target_val = data
+                    elif rid == 0x0101020c:
+                        min_off = a_off + 16
+                        min_val = data
+        pos += csz
+
+    patch_off = -1
+    if target_off >= 0 and target_val < min_target_sdk:
+        patch_off = target_off
+    elif target_off < 0 and min_off >= 0 and min_val < min_target_sdk:
+        patch_off = min_off
+    if patch_off < 0:
+        return axml
+
+    out = bytearray(axml)
+    struct.pack_into("<I", out, patch_off, min_target_sdk)
+    return bytes(out)
 
 
 def patch_shim(template: bytes, lib_name: str) -> bytes:
@@ -101,6 +155,10 @@ def bridge(src_apk: str, out_apk: str, native_out: str, keystore_path: str):
                         relocated.append(lib_name)
                         zout.writestr("assets/tinydroid32/armeabi-v7a/" + lib_name,
                                       zin.read(name), compress_type=zipfile.ZIP_STORED)
+                        continue
+                    if name == "AndroidManifest.xml":
+                        zout.writestr("AndroidManifest.xml", patch_manifest_target_sdk(zin.read(name)),
+                                      compress_type=zipfile.ZIP_DEFLATED)
                         continue
                     zout.writestr(info, zin.read(name))
 

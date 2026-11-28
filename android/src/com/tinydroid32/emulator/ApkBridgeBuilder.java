@@ -42,6 +42,7 @@ public final class ApkBridgeBuilder {
 
     private static final byte[] SLOT_MARKER = "TINYDROID32_LIBNAME_SLOT".getBytes(StandardCharsets.US_ASCII);
     private static final int PAGE_ALIGN_16K = 16384;
+    private static final int MIN_TARGET_SDK = 24;
 
     private static final class CountingOutputStream extends FilterOutputStream {
         long count = 0;
@@ -157,6 +158,19 @@ public final class ApkBridgeBuilder {
                         continue;
                     }
 
+                    if (name.equals("AndroidManifest.xml")) {
+                        byte[] manifestBytes;
+                        try (InputStream is = zf.getInputStream(e)) {
+                            manifestBytes = patchManifestTargetSdk(readAll(is));
+                        }
+                        ZipEntry outE = new ZipEntry(name);
+                        outE.setMethod(ZipEntry.DEFLATED);
+                        zos.putNextEntry(outE);
+                        zos.write(manifestBytes);
+                        zos.closeEntry();
+                        continue;
+                    }
+
                     // Preserve compression mode (STORED vs DEFLATED) for fast pass-through
                     ZipEntry outE = new ZipEntry(name);
                     if (e.getMethod() == ZipEntry.STORED) {
@@ -202,6 +216,73 @@ public final class ApkBridgeBuilder {
 
         if (cb != null) cb.onProgress(100, "Ready: " + outApk.getName());
         return outApk;
+    }
+
+    private static byte[] patchManifestTargetSdk(byte[] axml) {
+        if (axml == null || axml.length < 8) return axml;
+        ByteBuffer bb = ByteBuffer.wrap(axml).order(ByteOrder.LITTLE_ENDIAN);
+        int fileType = bb.getShort(0) & 0xFFFF;
+        int fileHdr = bb.getShort(2) & 0xFFFF;
+        if (fileType != 0x0003 || fileHdr != 8) return axml;
+
+        int[] resIds = new int[0];
+        int targetOff = -1;
+        int targetVal = 0;
+        int minOff = -1;
+        int minVal = 0;
+
+        int pos = 8;
+        while (pos + 8 <= axml.length) {
+            int ctype = bb.getShort(pos) & 0xFFFF;
+            int hsz = bb.getShort(pos + 2) & 0xFFFF;
+            int csz = bb.getInt(pos + 4);
+            if (csz < 8 || pos + csz > axml.length) break;
+
+            if (ctype == 0x0180) { // RES_XML_RESOURCE_MAP_TYPE
+                int cnt = (csz - hsz) / 4;
+                if (cnt > 0 && pos + hsz + cnt * 4 <= axml.length) {
+                    resIds = new int[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        resIds[i] = bb.getInt(pos + hsz + i * 4);
+                    }
+                }
+            } else if (ctype == 0x0102 && pos + hsz + 14 <= axml.length) { // RES_XML_START_ELEMENT_TYPE
+                int attrStart = bb.getShort(pos + hsz + 8) & 0xFFFF;
+                int attrSize = bb.getShort(pos + hsz + 10) & 0xFFFF;
+                int attrCount = bb.getShort(pos + hsz + 12) & 0xFFFF;
+                int aBase = pos + hsz + attrStart;
+                for (int i = 0; i < attrCount; i++) {
+                    int aOff = aBase + i * attrSize;
+                    if (aOff + 20 > pos + csz || attrSize < 20) break;
+                    int nameIdx = bb.getInt(aOff + 4);
+                    int dataType = bb.get(aOff + 15) & 0xFF;
+                    int data = bb.getInt(aOff + 16);
+                    if (nameIdx >= 0 && nameIdx < resIds.length && (dataType == 0x10 || dataType == 0x11)) {
+                        int rid = resIds[nameIdx];
+                        if (rid == 0x01010270) {
+                            targetOff = aOff + 16;
+                            targetVal = data;
+                        } else if (rid == 0x0101020c) {
+                            minOff = aOff + 16;
+                            minVal = data;
+                        }
+                    }
+                }
+            }
+            pos += csz;
+        }
+
+        int patchOff = -1;
+        if (targetOff >= 0 && targetVal < MIN_TARGET_SDK) {
+            patchOff = targetOff;
+        } else if (targetOff < 0 && minOff >= 0 && minVal < MIN_TARGET_SDK) {
+            patchOff = minOff;
+        }
+        if (patchOff < 0) return axml;
+
+        byte[] out = axml.clone();
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(patchOff, MIN_TARGET_SDK);
+        return out;
     }
 
     private static byte[] patchShim(byte[] template, String libName) {

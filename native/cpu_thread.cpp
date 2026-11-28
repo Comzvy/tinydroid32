@@ -1,17 +1,23 @@
 #include "cpu_thread.h"
 
+#include <algorithm>
 #include <android/log.h>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <time.h>
+#include <unistd.h>
 #include <vector>
 
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/A32/coprocessor.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/interface/halt_reason.h"
 
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "TinyDroid32", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "TinyDroid32", __VA_ARGS__)
@@ -33,10 +39,58 @@ std::atomic<CrashSymbolLookupFn> g_crash_lookup{nullptr};
 Dynarmic::ExclusiveMonitor g_exclusive_monitor{GUEST_MAX_THREADS};
 thread_local std::unique_ptr<GuestThread> tl_guest_thread;
 
+// Global JIT cache invalidation ring buffer
+struct InvalRange {
+    uint32_t start;
+    uint32_t len;
+};
+constexpr size_t INVAL_RING_SIZE = 256;
+std::mutex g_inval_mtx;
+std::array<InvalRange, INVAL_RING_SIZE> g_inval_ring{};
+std::atomic<uint64_t> g_inval_epoch{0};
+
+// Global thread registry & signal action table
+std::mutex g_threads_mtx;
+std::vector<GuestThread*> g_active_threads;
+
+std::mutex g_sigact_mtx;
+std::array<GuestSigAction, 65> g_guest_sigactions{};
+
+void host_noop_signal_handler(int) {}
+
+void ensure_host_noop_signals() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        struct sigaction sa{};
+        sa.sa_handler = host_noop_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; // no SA_RESTART so blocking syscalls return EINTR
+        sigaction(SIGPWR, &sa, nullptr);
+        sigaction(SIGXCPU, &sa, nullptr);
+    });
+}
+
 class Cp15Coprocessor final : public Dynarmic::A32::Coprocessor {
 public:
     explicit Cp15Coprocessor(uint32_t* tpidruro, uint32_t* tpidrurw)
         : tpidruro_(tpidruro), tpidrurw_(tpidrurw) {}
+
+    static std::uint64_t cp15_barrier_cb(void*, std::uint32_t, std::uint32_t) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return 0;
+    }
+
+    static std::uint64_t cp15_icimvau_cb(void*, std::uint32_t mva, std::uint32_t) {
+        invalidate_jit_cache_range(mva & ~63u, 64);
+        return 0;
+    }
+
+    static std::uint64_t cp15_pmccntr_cb(void*, std::uint32_t, std::uint32_t) {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint32_t>(
+            static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec));
+    }
 
     std::optional<Callback> CompileInternalOperation(
         bool, unsigned, Dynarmic::A32::CoprocReg, Dynarmic::A32::CoprocReg,
@@ -51,7 +105,18 @@ public:
             CRm == Dynarmic::A32::CoprocReg::C0 && opc2 == 2) {
             return tpidrurw_;
         }
-        return std::monostate{};
+        if (!two && opc1 == 0 && CRn == Dynarmic::A32::CoprocReg::C7) {
+            if (CRm == Dynarmic::A32::CoprocReg::C5 && opc2 == 1) {
+                return Callback{cp15_icimvau_cb, std::nullopt};
+            }
+            return Callback{cp15_barrier_cb, std::nullopt};
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LOGW("Unhandled CP15 MCR opc1=%u CRn=c%d CRm=c%d opc2=%u (sinking)",
+                 opc1, static_cast<int>(CRn), static_cast<int>(CRm), opc2);
+        }
+        return &dummy_sink_;
     }
 
     CallbackOrAccessTwoWords CompileSendTwoWords(
@@ -67,7 +132,16 @@ public:
             if (opc2 == 3) return tpidruro_;
             if (opc2 == 2) return tpidrurw_;
         }
-        return std::monostate{};
+        if (!two && opc1 == 0 && CRn == Dynarmic::A32::CoprocReg::C0 &&
+            CRm == Dynarmic::A32::CoprocReg::C0) {
+            if (opc2 == 0) return &midr_val_;
+            if (opc2 == 1) return &ctr_val_;
+        }
+        if (!two && opc1 == 0 && CRn == Dynarmic::A32::CoprocReg::C9 &&
+            CRm == Dynarmic::A32::CoprocReg::C13 && opc2 == 0) {
+            return Callback{cp15_pmccntr_cb, std::nullopt};
+        }
+        return &dummy_zero_;
     }
 
     CallbackOrAccessTwoWords CompileGetTwoWords(
@@ -88,6 +162,10 @@ public:
 private:
     uint32_t* tpidruro_;
     uint32_t* tpidrurw_;
+    uint32_t dummy_sink_ = 0;
+    uint32_t dummy_zero_ = 0;
+    uint32_t midr_val_ = 0x413FC090u;
+    uint32_t ctr_val_ = 0x83338003u;
 };
 
 } // namespace
@@ -98,6 +176,40 @@ Dynarmic::ExclusiveMonitor& get_global_monitor() {
 
 void set_crash_symbol_lookup(CrashSymbolLookupFn fn) {
     g_crash_lookup.store(fn, std::memory_order_release);
+}
+
+void invalidate_jit_cache_range(uint32_t start, uint32_t len) {
+    {
+        std::lock_guard<std::mutex> lock(g_inval_mtx);
+        uint64_t idx = g_inval_epoch.load(std::memory_order_relaxed);
+        g_inval_ring[idx % INVAL_RING_SIZE] = {start, len};
+        g_inval_epoch.store(idx + 1, std::memory_order_release);
+    }
+    if (GuestThread* gt = GuestThread::current()) {
+        gt->sync_jit_cache();
+    }
+}
+
+void set_guest_sigaction(int sig, const GuestSigAction& act, GuestSigAction* old_out) {
+    if (sig <= 0 || sig >= 65) return;
+    std::lock_guard<std::mutex> lock(g_sigact_mtx);
+    if (old_out) *old_out = g_guest_sigactions[sig];
+    g_guest_sigactions[sig] = act;
+}
+
+void get_guest_sigaction(int sig, GuestSigAction* out) {
+    if (!out) return;
+    if (sig <= 0 || sig >= 65) { *out = {}; return; }
+    std::lock_guard<std::mutex> lock(g_sigact_mtx);
+    *out = g_guest_sigactions[sig];
+}
+
+GuestThread* find_guest_thread_by_tid(uint32_t guest_tid) {
+    std::lock_guard<std::mutex> lock(g_threads_mtx);
+    for (GuestThread* t : g_active_threads) {
+        if (t && t->guest_tid() == guest_tid) return t;
+    }
+    return nullptr;
 }
 
 uint32_t register_hle_function(const char* name, HleHandler fn) {
@@ -135,6 +247,7 @@ struct GuestThread::Impl final : public Dynarmic::A32::UserCallbacks {
     std::vector<std::unique_ptr<Dynarmic::A32::Jit>> jits;
     int active_depth = -1;
     Dynarmic::A32::Jit* active_jit = nullptr;
+    std::mutex jit_mtx;
 
     explicit Impl(GuestThread& t) : owner(t) {
         tpidruro = t.slot_ ? t.slot_->tls_base : 0;
@@ -274,7 +387,30 @@ struct GuestThread::Impl final : public Dynarmic::A32::UserCallbacks {
 
     void CallSVC(std::uint32_t swi) override {
         if (swi == 0) {
-            if (active_jit) active_jit->HaltExecution();
+            if (!active_jit) return;
+            uint32_t pc = active_jit->Regs()[15];
+            if (pc == HLE_RETURN_SENTINEL || pc == HLE_RETURN_SENTINEL + 4) {
+                active_jit->HaltExecution();
+                return;
+            }
+            // Raw ARM32 Linux EABI syscall (svc #0 with syscall number in r7)
+            uint32_t nr = active_jit->Regs()[7];
+            if (nr == 0xF0002u /* __ARM_NR_cacheflush */) {
+                uint32_t s = active_jit->Regs()[0];
+                uint32_t e = active_jit->Regs()[1];
+                if (e > s) {
+                    invalidate_jit_cache_range(s, e - s);
+                }
+                active_jit->Regs()[0] = 0;
+            } else if (nr == 224u /* __NR_gettid */) {
+                active_jit->Regs()[0] = static_cast<uint32_t>(gettid());
+            } else if (nr == 20u /* __NR_getpid */) {
+                active_jit->Regs()[0] = static_cast<uint32_t>(getpid());
+            } else if (nr == 175u /* __NR_rt_sigprocmask */) {
+                active_jit->Regs()[0] = 0;
+            } else {
+                active_jit->Regs()[0] = static_cast<uint32_t>(-ENOSYS);
+            }
             return;
         }
         HleHandler fn = nullptr;
@@ -289,6 +425,7 @@ struct GuestThread::Impl final : public Dynarmic::A32::UserCallbacks {
         }
         owner.pc_overridden_ = false;
         fn(owner);
+        owner.sync_jit_cache();
         if (!owner.pc_overridden_ && active_jit) {
             uint32_t lr = active_jit->Regs()[14];
             uint32_t cpsr = active_jit->Cpsr();
@@ -314,10 +451,21 @@ struct GuestThread::Impl final : public Dynarmic::A32::UserCallbacks {
 
 GuestThread::GuestThread() {
     slot_ = alloc_thread_slot();
+    os_tid_ = gettid();
+    host_pthread_ = pthread_self();
     impl_ = std::make_unique<Impl>(*this);
+    last_inval_epoch_ = g_inval_epoch.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(g_threads_mtx);
+    g_active_threads.push_back(this);
 }
 
 GuestThread::~GuestThread() {
+    {
+        std::lock_guard<std::mutex> lock(g_threads_mtx);
+        g_active_threads.erase(
+            std::remove(g_active_threads.begin(), g_active_threads.end(), this),
+            g_active_threads.end());
+    }
     impl_.reset();
     if (slot_) {
         free_thread_slot(slot_);
@@ -336,8 +484,171 @@ GuestThread* GuestThread::ensure_current() {
     return tl_guest_thread.get();
 }
 
+void GuestThread::sync_jit_cache() {
+    uint64_t cur_epoch = g_inval_epoch.load(std::memory_order_acquire);
+    if (cur_epoch == last_inval_epoch_ || !impl_) return;
+
+    std::vector<InvalRange> ranges;
+    bool full_clear = false;
+    {
+        std::lock_guard<std::mutex> lock(g_inval_mtx);
+        cur_epoch = g_inval_epoch.load(std::memory_order_relaxed);
+        uint64_t delta = cur_epoch - last_inval_epoch_;
+        if (delta == 0) return;
+        if (delta > INVAL_RING_SIZE) {
+            full_clear = true;
+        } else {
+            for (uint64_t i = last_inval_epoch_; i < cur_epoch; ++i) {
+                const InvalRange& r = g_inval_ring[i % INVAL_RING_SIZE];
+                if (r.len == 0 || r.len >= 0x10000000u) {
+                    full_clear = true;
+                    break;
+                }
+                ranges.push_back(r);
+            }
+        }
+        last_inval_epoch_ = cur_epoch;
+    }
+
+    for (auto& j : impl_->jits) {
+        if (!j) continue;
+        if (full_clear) {
+            j->ClearCache();
+        } else {
+            for (const auto& r : ranges) {
+                j->InvalidateCacheRange(r.start, r.len);
+            }
+        }
+    }
+}
+
+void GuestThread::deliver_pending_signals(uint32_t mask_override, bool use_override) {
+    if (in_signal_delivery_) return;
+    uint64_t pend = pending_signals_.load(std::memory_order_acquire);
+    if (pend == 0) return;
+
+    uint32_t eff_mask = use_override ? mask_override : sig_mask_;
+    in_signal_delivery_ = true;
+
+    for (int sig = 1; sig <= 64; ++sig) {
+        uint64_t bit = 1ULL << sig;
+        if ((pend & bit) == 0) continue;
+        if (sig <= 32 && (eff_mask & (1u << (sig - 1))) != 0) continue;
+
+        uint64_t prev = pending_signals_.fetch_and(~bit, std::memory_order_acq_rel);
+        if ((prev & bit) == 0) continue;
+
+        GuestSigAction act;
+        get_guest_sigaction(sig, &act);
+        if (act.handler_va <= 1) continue; // SIG_DFL or SIG_IGN
+
+        // Build ARM32 siginfo_t (128B) + ucontext_t (724B) on guest stack
+        uint32_t cur_sp = impl_->active_jit ? impl_->active_jit->Regs()[13] : stack_top();
+        uint32_t uc_va = (cur_sp - 864u) & ~7u;
+        uint32_t si_va = uc_va + 728u;
+        if (uc_va >= GUEST_THREAD_BASE) {
+            std::memset(g_guest_base + uc_va, 0, 864);
+            guest_write<int32_t>(si_va + 0, sig); // si_signo
+            if (impl_->active_jit) {
+                const auto& r = impl_->active_jit->Regs();
+                for (int i = 0; i < 16; ++i) {
+                    guest_write<uint32_t>(uc_va + 20 + 12 + i * 4, r[i]);
+                }
+                guest_write<uint32_t>(uc_va + 20 + 76, impl_->active_jit->Cpsr());
+            }
+            guest_write<uint32_t>(uc_va + 104, eff_mask);
+        }
+
+        uint32_t saved_mask = sig_mask_;
+        sig_mask_ |= act.mask;
+        if (sig <= 32 && !(act.flags & 0x40000000u /* SA_NODEFER */)) {
+            sig_mask_ |= (1u << (sig - 1));
+        }
+
+        uint32_t regs[4] = {static_cast<uint32_t>(sig), si_va, uc_va, 0};
+        CallGuest(act.handler_va, regs);
+        sig_mask_ = saved_mask;
+    }
+
+    in_signal_delivery_ = false;
+}
+
+int GuestThread::sigsuspend_wait(uint32_t temp_mask) {
+    {
+        std::unique_lock<std::mutex> lock(sig_mtx_);
+        sig_cv_.wait(lock, [&]() {
+            uint64_t pend = pending_signals_.load(std::memory_order_acquire);
+            for (int sig = 1; sig <= 64; ++sig) {
+                if ((pend & (1ULL << sig)) == 0) continue;
+                if (sig <= 32 && (temp_mask & (1u << (sig - 1))) != 0) continue;
+                return true;
+            }
+            return false;
+        });
+    }
+    deliver_pending_signals(temp_mask, true);
+    guest_errno_ = EINTR;
+    return -1;
+}
+
+uint32_t GuestThread::swap_sig_mask(int how, uint32_t new_set, bool has_new) {
+    uint32_t old = sig_mask_;
+    if (has_new) {
+        if (how == 0 /* SIG_BLOCK */) sig_mask_ |= new_set;
+        else if (how == 1 /* SIG_UNBLOCK */) sig_mask_ &= ~new_set;
+        else if (how == 2 /* SIG_SETMASK */) sig_mask_ = new_set;
+    }
+    return old;
+}
+
+int send_guest_signal_impl(GuestThread* target, int sig) {
+    if (!target) return ESRCH;
+    if (sig == 0) return 0;
+    if (sig < 0 || sig >= 65) return EINVAL;
+
+    ensure_host_noop_signals();
+    {
+        std::lock_guard<std::mutex> lk(target->sig_mtx_);
+        target->pending_signals_.fetch_or(1ULL << sig, std::memory_order_release);
+    }
+    target->sig_cv_.notify_all();
+
+    {
+        std::lock_guard<std::mutex> jlk(target->impl_->jit_mtx);
+        if (target->impl_->active_jit) {
+            target->impl_->active_jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+        }
+    }
+
+    if (sig == SIGPWR || sig == SIGXCPU) {
+        pthread_kill(target->host_pthread_, sig);
+    }
+    return 0;
+}
+
+int send_guest_signal_by_tid(uint32_t guest_tid, int sig) {
+    GuestThread* target = find_guest_thread_by_tid(guest_tid);
+    return send_guest_signal_impl(target, sig);
+}
+
+int send_guest_signal_by_os_tid(int os_tid, int sig) {
+    GuestThread* target = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_threads_mtx);
+        for (GuestThread* t : g_active_threads) {
+            if (t && t->os_tid() == os_tid) {
+                target = t;
+                break;
+            }
+        }
+    }
+    return send_guest_signal_impl(target, sig);
+}
+
 uint64_t GuestThread::CallGuest(uint32_t pc, const uint32_t* regs_r0_r3,
                                 const uint32_t* stack_args, size_t stack_count) {
+    sync_jit_cache();
+
     int prev_depth = impl_->active_depth;
     Dynarmic::A32::Jit* prev_jit = impl_->active_jit;
 
@@ -371,15 +682,39 @@ uint64_t GuestThread::CallGuest(uint32_t pc, const uint32_t* regs_r0_r3,
     jit->SetCpsr(0x00000010u | ((pc & 1u) ? (1u << 5) : 0u));
     jit->SetFpscr(0);
 
-    impl_->active_depth = depth;
-    impl_->active_jit = jit;
-    jit->Run();
+    {
+        std::lock_guard<std::mutex> jlk(impl_->jit_mtx);
+        impl_->active_depth = depth;
+        impl_->active_jit = jit;
+    }
+
+    while (true) {
+        Dynarmic::HaltReason hr = jit->Run();
+        bool cont = false;
+        if (Dynarmic::Has(hr, Dynarmic::HaltReason::UserDefined2)) {
+            jit->ClearHalt(Dynarmic::HaltReason::UserDefined2);
+            deliver_pending_signals(0, false);
+            hr &= ~Dynarmic::HaltReason::UserDefined2;
+            cont = true;
+        }
+        if (Dynarmic::Has(hr, Dynarmic::HaltReason::CacheInvalidation)) {
+            hr &= ~Dynarmic::HaltReason::CacheInvalidation;
+            cont = true;
+        }
+        if (cont && !hr) {
+            continue;
+        }
+        break;
+    }
 
     uint64_t ret = static_cast<uint64_t>(jit->Regs()[0]) |
                    (static_cast<uint64_t>(jit->Regs()[1]) << 32);
 
-    impl_->active_depth = prev_depth;
-    impl_->active_jit = prev_jit;
+    {
+        std::lock_guard<std::mutex> jlk(impl_->jit_mtx);
+        impl_->active_depth = prev_depth;
+        impl_->active_jit = prev_jit;
+    }
     return ret;
 }
 

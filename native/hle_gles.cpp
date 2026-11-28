@@ -17,9 +17,15 @@ namespace tinydroid32 {
 
 namespace {
 
+void* g_libgles1 = nullptr;
 void* g_libgles2 = nullptr;
 void* g_libgles3 = nullptr;
 void* g_libegl = nullptr;
+
+inline void* sym_gl1(const char* name) {
+    if (!g_libgles1) g_libgles1 = dlopen("libGLESv1_CM.so", RTLD_NOW);
+    return g_libgles1 ? dlsym(g_libgles1, name) : nullptr;
+}
 
 inline void* sym_gl(const char* name) {
     if (!g_libgles2) g_libgles2 = dlopen("libGLESv2.so", RTLD_NOW);
@@ -1669,6 +1675,142 @@ GL_UNIFORM_M(glUniformMatrix2fv)
 GL_UNIFORM_M(glUniformMatrix3fv)
 GL_UNIFORM_M(glUniformMatrix4fv)
 
+// ---------- GLES 1.1 Fixed-Function Pass-Through ----------
+static const void* resolve_gles1_array_ptr(uint32_t ptr32) {
+    using GetInt = void (*)(uint32_t, int32_t*);
+    static auto get_int = reinterpret_cast<GetInt>(sym_gl("glGetIntegerv"));
+    int32_t vbo = 0;
+    if (get_int) get_int(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &vbo);
+    return (vbo != 0) ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr32))
+                      : guest_to_host_const(ptr32);
+}
+
+void hle_glAlphaFunc(GuestThread& t) {
+    using Fn = void (*)(uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glAlphaFunc"));
+    if (fn) fn(t.get_reg(0), u32_to_f32(t.get_reg(1)));
+}
+void hle_glClientActiveTexture(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glClientActiveTexture"));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glColor4f(GuestThread& t) {
+    using Fn = void (*)(float, float, float, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glColor4f"));
+    if (fn) fn(u32_to_f32(t.get_reg(0)), u32_to_f32(t.get_reg(1)), u32_to_f32(t.get_reg(2)), u32_to_f32(t.get_reg(3)));
+}
+void hle_glColorPointer(GuestThread& t) {
+    using Fn = void (*)(int32_t, uint32_t, int32_t, const void*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glColorPointer"));
+    if (fn) fn(static_cast<int32_t>(t.get_reg(0)), t.get_reg(1), static_cast<int32_t>(t.get_reg(2)), resolve_gles1_array_ptr(t.get_reg(3)));
+}
+void hle_glDisableClientState(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glDisableClientState"));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glEnableClientState(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glEnableClientState"));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glFogf(GuestThread& t) {
+    using Fn = void (*)(uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glFogf"));
+    if (fn) fn(t.get_reg(0), u32_to_f32(t.get_reg(1)));
+}
+void hle_glFogfv(GuestThread& t) {
+    using Fn = void (*)(uint32_t, const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glFogfv"));
+    if (fn) fn(t.get_reg(0), static_cast<const float*>(guest_to_host_const(t.get_reg(1))));
+}
+void hle_glFogx(GuestThread& t) {
+    using Fn = void (*)(uint32_t, int32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glFogx"));
+    if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)));
+}
+void hle_glLightModelf(GuestThread& t) {
+    using Fn = void (*)(uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLightModelf"));
+    if (fn) fn(t.get_reg(0), u32_to_f32(t.get_reg(1)));
+}
+void hle_glLightModelfv(GuestThread& t) {
+    using Fn = void (*)(uint32_t, const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLightModelfv"));
+    if (fn) fn(t.get_reg(0), static_cast<const float*>(guest_to_host_const(t.get_reg(1))));
+}
+void hle_glLightf(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLightf"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), u32_to_f32(t.get_reg(2)));
+}
+void hle_glLightfv(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLightfv"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<const float*>(guest_to_host_const(t.get_reg(2))));
+}
+void hle_glLoadIdentity(GuestThread&) {
+    using Fn = void (*)();
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLoadIdentity"));
+    if (fn) fn();
+}
+void hle_glLoadMatrixf(GuestThread& t) {
+    using Fn = void (*)(const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glLoadMatrixf"));
+    if (fn) fn(static_cast<const float*>(guest_to_host_const(t.get_reg(0))));
+}
+void hle_glMaterialf(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glMaterialf"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), u32_to_f32(t.get_reg(2)));
+}
+void hle_glMaterialfv(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glMaterialfv"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<const float*>(guest_to_host_const(t.get_reg(2))));
+}
+void hle_glMatrixMode(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glMatrixMode"));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glNormalPointer(GuestThread& t) {
+    using Fn = void (*)(uint32_t, int32_t, const void*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glNormalPointer"));
+    if (fn) fn(t.get_reg(0), static_cast<int32_t>(t.get_reg(1)), resolve_gles1_array_ptr(t.get_reg(2)));
+}
+void hle_glShadeModel(GuestThread& t) {
+    using Fn = void (*)(uint32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glShadeModel"));
+    if (fn) fn(t.get_reg(0));
+}
+void hle_glTexCoordPointer(GuestThread& t) {
+    using Fn = void (*)(int32_t, uint32_t, int32_t, const void*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glTexCoordPointer"));
+    if (fn) fn(static_cast<int32_t>(t.get_reg(0)), t.get_reg(1), static_cast<int32_t>(t.get_reg(2)), resolve_gles1_array_ptr(t.get_reg(3)));
+}
+void hle_glTexEnvf(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, float);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glTexEnvf"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), u32_to_f32(t.get_reg(2)));
+}
+void hle_glTexEnvfv(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, const float*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glTexEnvfv"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<const float*>(guest_to_host_const(t.get_reg(2))));
+}
+void hle_glTexEnvi(GuestThread& t) {
+    using Fn = void (*)(uint32_t, uint32_t, int32_t);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glTexEnvi"));
+    if (fn) fn(t.get_reg(0), t.get_reg(1), static_cast<int32_t>(t.get_reg(2)));
+}
+void hle_glVertexPointer(GuestThread& t) {
+    using Fn = void (*)(int32_t, uint32_t, int32_t, const void*);
+    static auto fn = reinterpret_cast<Fn>(sym_gl1("glVertexPointer"));
+    if (fn) fn(static_cast<int32_t>(t.get_reg(0)), t.get_reg(1), static_cast<int32_t>(t.get_reg(2)), resolve_gles1_array_ptr(t.get_reg(3)));
+}
+
 } // namespace
 
 void register_hle_gles() {
@@ -1916,6 +2058,47 @@ void register_hle_gles() {
     REG(eglDestroySyncKHR);
     REG(eglClientWaitSyncKHR);
     REG(eglGetSyncAttribKHR);
+
+    // GLES 1.1 fixed-function & OES framebuffer aliases
+    REG(glAlphaFunc);
+    REG(glClientActiveTexture);
+    REG(glColor4f);
+    REG(glColorPointer);
+    REG(glDisableClientState);
+    REG(glEnableClientState);
+    REG(glFogf);
+    REG(glFogfv);
+    REG(glFogx);
+    REG(glLightModelf);
+    REG(glLightModelfv);
+    REG(glLightf);
+    REG(glLightfv);
+    REG(glLoadIdentity);
+    REG(glLoadMatrixf);
+    REG(glMaterialf);
+    REG(glMaterialfv);
+    REG(glMatrixMode);
+    REG(glNormalPointer);
+    REG(glShadeModel);
+    REG(glTexCoordPointer);
+    REG(glTexEnvf);
+    REG(glTexEnvfv);
+    REG(glTexEnvi);
+    REG(glVertexPointer);
+
+    register_hle_function("glBindFramebufferOES", hle_glBindFramebuffer);
+    register_hle_function("glBindRenderbufferOES", hle_glBindRenderbuffer);
+    register_hle_function("glCheckFramebufferStatusOES", hle_glCheckFramebufferStatus);
+    register_hle_function("glDeleteFramebuffersOES", hle_glDeleteFramebuffers);
+    register_hle_function("glDeleteRenderbuffersOES", hle_glDeleteRenderbuffers);
+    register_hle_function("glFramebufferRenderbufferOES", hle_glFramebufferRenderbuffer);
+    register_hle_function("glFramebufferTexture2DOES", hle_glFramebufferTexture2D);
+    register_hle_function("glGenFramebuffersOES", hle_glGenFramebuffers);
+    register_hle_function("glGenRenderbuffersOES", hle_glGenRenderbuffers);
+    register_hle_function("glGenerateMipmapOES", hle_glGenerateMipmap);
+    register_hle_function("glGetFramebufferAttachmentParameterivOES", hle_glGetFramebufferAttachmentParameteriv);
+    register_hle_function("glGetRenderbufferParameterivOES", hle_glGetRenderbufferParameteriv);
+    register_hle_function("glRenderbufferStorageOES", hle_glRenderbufferStorage);
 #undef REG
 }
 

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
-#include <functional>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
 #include <string>
+#include <sys/types.h>
 
 #include "guest_mem.h"
 
@@ -22,6 +26,22 @@ using HleHandler = void (*)(GuestThread& t);
 // Global HLE dispatch registration
 uint32_t register_hle_function(const char* name, HleHandler fn);
 uint32_t find_hle_thunk(const char* name);
+
+// Thread-safe Dynarmic JIT cache invalidation for self-modifying code / Mono JIT
+void invalidate_jit_cache_range(uint32_t start, uint32_t len);
+
+// Cooperative guest signal table (for Boehm GC / Mono signal chaining)
+struct GuestSigAction {
+    uint32_t handler_va = 0;
+    uint32_t mask = 0;
+    uint32_t flags = 0;
+    uint32_t restorer = 0;
+};
+void set_guest_sigaction(int sig, const GuestSigAction& act, GuestSigAction* old_out);
+void get_guest_sigaction(int sig, GuestSigAction* out);
+int send_guest_signal_by_tid(uint32_t guest_tid, int sig);
+int send_guest_signal_by_os_tid(int os_tid, int sig);
+GuestThread* find_guest_thread_by_tid(uint32_t guest_tid);
 
 // Symbol lookup callback for crash diagnostics (implemented by elf32_loader)
 using CrashSymbolLookupFn = std::string (*)(uint32_t addr);
@@ -80,8 +100,19 @@ public:
     void mark_pc_overridden() { pc_overridden_ = true; }
 
     uint32_t tls_base() const { return slot_ ? slot_->tls_base : 0; }
+    uint32_t stack_base() const { return slot_ ? slot_->stack_base : 0; }
+    uint32_t stack_top() const { return slot_ ? slot_->stack_top : 0; }
     int      slot_id() const { return slot_ ? slot_->slot_id : -1; }
     uint32_t& guest_errno_ref() { return guest_errno_; }
+
+    uint32_t guest_tid() const { return guest_tid_; }
+    void     set_guest_tid(uint32_t tid) { guest_tid_ = tid; }
+    pid_t    os_tid() const { return os_tid_; }
+
+    void sync_jit_cache();
+    void deliver_pending_signals(uint32_t mask_override, bool use_override);
+    int  sigsuspend_wait(uint32_t temp_mask);
+    uint32_t swap_sig_mask(int how, uint32_t new_set, bool has_new);
 
     void Halt();
     void DumpCrash(const char* reason, uint32_t pc);
@@ -92,8 +123,18 @@ private:
     ThreadSlot* slot_ = nullptr;
     uint32_t guest_errno_ = 0;
     bool pc_overridden_ = false;
+    uint32_t guest_tid_ = 0;
+    pid_t os_tid_ = 0;
+    pthread_t host_pthread_{};
+    std::atomic<uint64_t> pending_signals_{0};
+    uint32_t sig_mask_ = 0;
+    std::mutex sig_mtx_;
+    std::condition_variable sig_cv_;
+    bool in_signal_delivery_ = false;
+    uint64_t last_inval_epoch_ = 0;
 
     friend struct Impl;
+    friend int send_guest_signal_impl(GuestThread* target, int sig);
 };
 
 Dynarmic::ExclusiveMonitor& get_global_monitor();

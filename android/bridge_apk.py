@@ -4,12 +4,14 @@ CLI bridge tool matching TinyDroid32's ApkBridgeBuilder pipeline.
 Bridges any 32-bit armeabi-v7a or armeabi APK to run on 64-bit-only Android via TinyDroid32.
 """
 import argparse
+import hashlib
 import os
 import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 PROJ_DIR = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ["HOME"]
@@ -33,6 +35,175 @@ def ensure_keystore(keystore_path: str):
             "-keypass", "tinydroid32",
             "-dname", "CN=TinyDroid32, OU=Emulator, O=TinyDroid32, L=ID, S=ID, C=ID",
         ], check=True)
+
+
+def is_arm32_elf(data: bytes) -> bool:
+    return (
+        len(data) >= 20
+        and data[:4] == b"\x7fELF"
+        and data[4] == 1
+        and data[5] == 1
+        and struct.unpack_from("<H", data, 18)[0] == 40
+    )
+
+
+def _read_uleb128(buf: bytes, off: int):
+    res, shift = 0, 0
+    while off < len(buf):
+        b = buf[off]
+        off += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, off
+        shift += 7
+    return res, off
+
+
+def _dalvik_insn_width(dex: bytes, insn_byte_off: int) -> int:
+    w0 = struct.unpack_from("<H", dex, insn_byte_off)[0]
+    op = w0 & 0xFF
+    if op == 0x00:
+        if w0 == 0x0100:
+            size = struct.unpack_from("<H", dex, insn_byte_off + 2)[0]
+            return size * 2 + 4
+        if w0 == 0x0200:
+            size = struct.unpack_from("<H", dex, insn_byte_off + 2)[0]
+            return size * 4 + 2
+        if w0 == 0x0300:
+            elem_w, size = struct.unpack_from("<HI", dex, insn_byte_off + 2)
+            return (elem_w * size + 1) // 2 + 4
+        return 1
+    if op == 0x18:
+        return 5
+    if op in (0x03, 0x06, 0x09, 0x14, 0x17, 0x1B, 0x24, 0x25, 0x26, 0x2A, 0x2B, 0x2C) or (
+        0x6E <= op <= 0x72 or 0x74 <= op <= 0x78
+    ):
+        return 3
+    if op in (0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1F, 0x20, 0x22, 0x23, 0x29) or (
+        0x2D <= op <= 0x6D or 0x90 <= op <= 0xAF or 0xD0 <= op <= 0xE2
+    ):
+        return 2
+    return 1
+
+
+def patch_dex_cpu_features(dex_bytes: bytes) -> tuple[bytes, int]:
+    if len(dex_bytes) < 112 or dex_bytes[:4] != b"dex\n":
+        return dex_bytes, 0
+
+    str_cnt, str_off = struct.unpack_from("<II", dex_bytes, 56)
+    type_cnt, type_off = struct.unpack_from("<II", dex_bytes, 64)
+    meth_cnt, meth_off = struct.unpack_from("<II", dex_bytes, 88)
+    cls_cnt, cls_off = struct.unpack_from("<II", dex_bytes, 96)
+
+    idx_cpuinfo = -1
+    idx_contains = -1
+    idx_string_type_str = -1
+    feat_str_idx = set()
+
+    for i in range(str_cnt):
+        off = struct.unpack_from("<I", dex_bytes, str_off + i * 4)[0]
+        _, p = _read_uleb128(dex_bytes, off)
+        end = dex_bytes.find(0, p)
+        if end < 0:
+            continue
+        length = end - p
+        if length < 3 or length > 24:
+            continue
+        s = dex_bytes[p:end].decode("utf-8", "replace")
+        if s == "/proc/cpuinfo":
+            idx_cpuinfo = i
+        elif s == "contains":
+            idx_contains = i
+        elif s == "Ljava/lang/String;":
+            idx_string_type_str = i
+        elif s in ("vfpv3", "neon", "vfp"):
+            feat_str_idx.add(i)
+
+    if idx_cpuinfo < 0 or idx_contains < 0 or idx_string_type_str < 0 or not feat_str_idx:
+        return dex_bytes, 0
+
+    string_type_idx = -1
+    for i in range(type_cnt):
+        if struct.unpack_from("<I", dex_bytes, type_off + i * 4)[0] == idx_string_type_str:
+            string_type_idx = i
+            break
+    if string_type_idx < 0:
+        return dex_bytes, 0
+
+    string_contains_meth_ids = set()
+    for i in range(meth_cnt):
+        c_idx, _, n_idx = struct.unpack_from("<HHI", dex_bytes, meth_off + i * 8)
+        if c_idx == string_type_idx and n_idx == idx_contains:
+            string_contains_meth_ids.add(i)
+    if not string_contains_meth_ids:
+        return dex_bytes, 0
+
+    dex = bytearray(dex_bytes)
+    patched = 0
+
+    for i in range(cls_cnt):
+        cd_off = struct.unpack_from("<I", dex, cls_off + i * 32 + 24)[0]
+        if cd_off == 0:
+            continue
+        off = cd_off
+        sf, off = _read_uleb128(dex, off)
+        inf, off = _read_uleb128(dex, off)
+        dm, off = _read_uleb128(dex, off)
+        vm, off = _read_uleb128(dex, off)
+        for _ in range(sf + inf):
+            _, off = _read_uleb128(dex, off)
+            _, off = _read_uleb128(dex, off)
+        for _ in range(dm + vm):
+            _, off = _read_uleb128(dex, off)
+            _, off = _read_uleb128(dex, off)
+            code_off, off = _read_uleb128(dex, off)
+            if code_off == 0:
+                continue
+            insns_size = struct.unpack_from("<I", dex, code_off + 12)[0]
+            insns_base = code_off + 16
+
+            has_cpuinfo = False
+            pc = 0
+            while pc < insns_size:
+                w0 = struct.unpack_from("<H", dex, insns_base + pc * 2)[0]
+                w = max(1, _dalvik_insn_width(dex, insns_base + pc * 2))
+                if (w0 & 0xFF) == 0x1A and pc + 1 < insns_size:
+                    if struct.unpack_from("<H", dex, insns_base + (pc + 1) * 2)[0] == idx_cpuinfo:
+                        has_cpuinfo = True
+                        break
+                pc += w
+            if not has_cpuinfo:
+                continue
+
+            pc = 0
+            while pc < insns_size:
+                w = max(1, _dalvik_insn_width(dex, insns_base + pc * 2))
+                if pc + 8 <= insns_size:
+                    op0 = dex[insns_base + pc * 2]
+                    str_idx = struct.unpack_from("<H", dex, insns_base + (pc + 1) * 2)[0]
+                    op2 = dex[insns_base + (pc + 2) * 2]
+                    meth_idx = struct.unpack_from("<H", dex, insns_base + (pc + 3) * 2)[0]
+                    w5 = struct.unpack_from("<H", dex, insns_base + (pc + 5) * 2)[0]
+                    op5 = w5 & 0xFF
+                    vr = w5 >> 8
+                    w6 = struct.unpack_from("<H", dex, insns_base + (pc + 6) * 2)[0]
+                    op6 = w6 & 0xFF
+                    rel = struct.unpack_from("<h", dex, insns_base + (pc + 7) * 2)[0]
+                    if (
+                        op0 == 0x1A and str_idx in feat_str_idx
+                        and op2 == 0x6E and meth_idx in string_contains_meth_ids
+                        and op5 == 0x0A
+                        and op6 == 0x38 and ((w6 >> 8) & 0xFF) == vr and rel > 0
+                    ):
+                        patch_off = insns_base + (pc + 6) * 2
+                        dex[patch_off:patch_off + 4] = b"\x00\x00\x00\x00"
+                        patched += 1
+                pc += w
+
+    if patched > 0:
+        dex[12:32] = hashlib.sha1(dex[32:]).digest()
+        struct.pack_into("<I", dex, 8, zlib.adler32(dex[12:]) & 0xFFFFFFFF)
+    return bytes(dex), patched
 
 
 def patch_manifest_target_sdk(axml: bytes, min_target_sdk: int = 24) -> bytes:
@@ -153,12 +324,28 @@ def bridge(src_apk: str, out_apk: str, native_out: str, keystore_path: str):
                     if name.startswith(source_abi) and name.endswith(".so"):
                         lib_name = name[len(source_abi):]
                         relocated.append(lib_name)
+                        lib_bytes = zin.read(info)
+                        abi_dir = "armeabi-v7a" if has_v7a else "armeabi"
+                        real_name = f"assets/libs/{abi_dir}/{lib_name}"
+                        if real_name in names:
+                            with zipfile.ZipFile(src_apk, "r") as zreal:
+                                cand = zreal.read(real_name)
+                            if len(cand) > len(lib_bytes) and is_arm32_elf(cand):
+                                lib_bytes = cand
                         zout.writestr("assets/tinydroid32/armeabi-v7a/" + lib_name,
-                                      zin.read(name), compress_type=zipfile.ZIP_STORED)
+                                      lib_bytes, compress_type=zipfile.ZIP_STORED)
                         continue
                     if name == "AndroidManifest.xml":
                         zout.writestr("AndroidManifest.xml", patch_manifest_target_sdk(zin.read(name)),
                                       compress_type=zipfile.ZIP_DEFLATED)
+                        continue
+                    if "/" not in name and name.startswith("classes") and name.endswith(".dex"):
+                        patched_dex, n_patched = patch_dex_cpu_features(zin.read(info))
+                        if n_patched > 0:
+                            print(f"Patched {n_patched} Java /proc/cpuinfo VFP/NEON checks in {name}")
+                            zout.writestr(name, patched_dex, compress_type=zipfile.ZIP_DEFLATED)
+                        else:
+                            zout.writestr(info, patched_dex)
                         continue
                     zout.writestr(info, zin.read(name))
 

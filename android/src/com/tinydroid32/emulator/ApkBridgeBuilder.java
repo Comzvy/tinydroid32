@@ -29,6 +29,7 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.zip.Adler32;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -152,9 +153,22 @@ public final class ApkBridgeBuilder {
                         String libName = name.substring(sourceAbiPrefix.length());
                         relocatedLibs.add(libName);
                         if (cb != null) cb.onProgress(10 + (count * 55) / Math.max(total, 1), "Relocating " + libName);
+                        byte[] libBytes;
                         try (InputStream is = zf.getInputStream(e)) {
-                            writeAlignedStoredEntry(zos, counter, "assets/tinydroid32/armeabi-v7a/" + libName, readAll(is), 4);
+                            libBytes = readAll(is);
                         }
+                        String abiDir = hasV7a ? "armeabi-v7a" : "armeabi";
+                        ZipEntry realEntry = zf.getEntry("assets/libs/" + abiDir + "/" + libName);
+                        if (realEntry != null && !realEntry.isDirectory() && realEntry.getSize() > libBytes.length) {
+                            byte[] candidate;
+                            try (InputStream ris = zf.getInputStream(realEntry)) {
+                                candidate = readAll(ris);
+                            }
+                            if (isArm32Elf(candidate)) {
+                                libBytes = candidate;
+                            }
+                        }
+                        writeAlignedStoredEntry(zos, counter, "assets/tinydroid32/armeabi-v7a/" + libName, libBytes, 4);
                         continue;
                     }
 
@@ -167,6 +181,18 @@ public final class ApkBridgeBuilder {
                         outE.setMethod(ZipEntry.DEFLATED);
                         zos.putNextEntry(outE);
                         zos.write(manifestBytes);
+                        zos.closeEntry();
+                        continue;
+                    }
+                    if (!name.contains("/") && name.startsWith("classes") && name.endsWith(".dex")) {
+                        byte[] dexBytes;
+                        try (InputStream is = zf.getInputStream(e)) {
+                            dexBytes = patchDexCpuFeatures(readAll(is));
+                        }
+                        ZipEntry outE = new ZipEntry(name);
+                        outE.setMethod(ZipEntry.DEFLATED);
+                        zos.putNextEntry(outE);
+                        zos.write(dexBytes);
                         zos.closeEntry();
                         continue;
                     }
@@ -216,6 +242,14 @@ public final class ApkBridgeBuilder {
 
         if (cb != null) cb.onProgress(100, "Ready: " + outApk.getName());
         return outApk;
+    }
+
+    private static boolean isArm32Elf(byte[] data) {
+        if (data == null || data.length < 20) return false;
+        if (data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') return false;
+        if (data[4] != 1 || data[5] != 1) return false;
+        int eMachine = (data[18] & 0xFF) | ((data[19] & 0xFF) << 8);
+        return eMachine == 40;
     }
 
     private static byte[] patchManifestTargetSdk(byte[] axml) {
@@ -593,5 +627,211 @@ public final class ApkBridgeBuilder {
             }
         }
         return derTag(0x06, out.toByteArray());
+    }
+
+    private static int readU16LE(byte[] b, int off) {
+        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
+    }
+
+    private static int readU32LE(byte[] b, int off) {
+        return (b[off] & 0xFF)
+                | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16)
+                | ((b[off + 3] & 0xFF) << 24);
+    }
+
+    private static int[] readUleb128(byte[] b, int off) {
+        int res = 0, shift = 0;
+        while (off < b.length) {
+            int v = b[off++] & 0xFF;
+            res |= (v & 0x7F) << shift;
+            if ((v & 0x80) == 0) break;
+            shift += 7;
+        }
+        return new int[]{res, off};
+    }
+
+    private static int dalvikInsnWidth(byte[] dex, int insnByteOff) {
+        int w0 = readU16LE(dex, insnByteOff);
+        int op = w0 & 0xFF;
+        if (op == 0x00) {
+            if (w0 == 0x0100) {
+                int size = readU16LE(dex, insnByteOff + 2);
+                return size * 2 + 4;
+            }
+            if (w0 == 0x0200) {
+                int size = readU16LE(dex, insnByteOff + 2);
+                return size * 4 + 2;
+            }
+            if (w0 == 0x0300) {
+                int elemWidth = readU16LE(dex, insnByteOff + 2);
+                int size = readU32LE(dex, insnByteOff + 4);
+                return (elemWidth * size + 1) / 2 + 4;
+            }
+            return 1;
+        }
+        if (op == 0x18) return 5;
+        if ((op == 0x03 || op == 0x06 || op == 0x09 || op == 0x14 || op == 0x17 || op == 0x1b
+                || (op >= 0x24 && op <= 0x26) || (op >= 0x2a && op <= 0x2c)
+                || (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78))) {
+            return 3;
+        }
+        if ((op == 0x02 || op == 0x05 || op == 0x08 || op == 0x13 || op == 0x15 || op == 0x16
+                || op == 0x19 || op == 0x1a || op == 0x1c || op == 0x1f || op == 0x20
+                || op == 0x22 || op == 0x23 || op == 0x29
+                || (op >= 0x2d && op <= 0x6d)
+                || (op >= 0x90 && op <= 0xaf)
+                || (op >= 0xd0 && op <= 0xe2))) {
+            return 2;
+        }
+        return 1;
+    }
+
+    /**
+     * Neutralizes Java-side /proc/cpuinfo VFP/NEON feature checks (e.g. Unity 3.x/4.x
+     * com.unity3d.player.b) that fail on ARM64 Linux because /proc/cpuinfo reports
+     * "fp asimd" instead of "vfp vfpv3 neon".
+     */
+    private static byte[] patchDexCpuFeatures(byte[] dex) {
+        if (dex.length < 112 || dex[0] != 'd' || dex[1] != 'e' || dex[2] != 'x' || dex[3] != '\n') {
+            return dex;
+        }
+        int strCnt = readU32LE(dex, 56);
+        int strOff = readU32LE(dex, 60);
+        int typeCnt = readU32LE(dex, 64);
+        int typeOff = readU32LE(dex, 68);
+        int methCnt = readU32LE(dex, 88);
+        int methOff = readU32LE(dex, 92);
+        int clsCnt = readU32LE(dex, 96);
+        int clsOff = readU32LE(dex, 100);
+
+        int idxCpuInfo = -1;
+        int idxContains = -1;
+        int idxStringTypeStr = -1;
+        Set<Integer> featStrIdx = new HashSet<>();
+
+        for (int i = 0; i < strCnt; i++) {
+            int off = readU32LE(dex, strOff + i * 4);
+            int[] u = readUleb128(dex, off);
+            int p = u[1];
+            int end = p;
+            while (end < dex.length && dex[end] != 0) end++;
+            int len = end - p;
+            if (len < 3 || len > 24) continue;
+            String s = new String(dex, p, len, StandardCharsets.UTF_8);
+            if ("/proc/cpuinfo".equals(s)) idxCpuInfo = i;
+            else if ("contains".equals(s)) idxContains = i;
+            else if ("Ljava/lang/String;".equals(s)) idxStringTypeStr = i;
+            else if ("vfpv3".equals(s) || "neon".equals(s) || "vfp".equals(s)) featStrIdx.add(i);
+        }
+
+        if (idxCpuInfo < 0 || idxContains < 0 || idxStringTypeStr < 0 || featStrIdx.isEmpty()) {
+            return dex;
+        }
+
+        int stringTypeIdx = -1;
+        for (int i = 0; i < typeCnt; i++) {
+            if (readU32LE(dex, typeOff + i * 4) == idxStringTypeStr) {
+                stringTypeIdx = i;
+                break;
+            }
+        }
+        if (stringTypeIdx < 0) return dex;
+
+        Set<Integer> stringContainsMethIds = new HashSet<>();
+        for (int i = 0; i < methCnt; i++) {
+            int off = methOff + i * 8;
+            int cIdx = readU16LE(dex, off);
+            int nIdx = readU32LE(dex, off + 4);
+            if (cIdx == stringTypeIdx && nIdx == idxContains) {
+                stringContainsMethIds.add(i);
+            }
+        }
+        if (stringContainsMethIds.isEmpty()) return dex;
+
+        int patched = 0;
+        for (int i = 0; i < clsCnt; i++) {
+            int cdOff = readU32LE(dex, clsOff + i * 32 + 24);
+            if (cdOff == 0) continue;
+            int off = cdOff;
+            int[] u;
+            u = readUleb128(dex, off); int sf = u[0]; off = u[1];
+            u = readUleb128(dex, off); int inf = u[0]; off = u[1];
+            u = readUleb128(dex, off); int dm = u[0]; off = u[1];
+            u = readUleb128(dex, off); int vm = u[0]; off = u[1];
+            for (int f = 0; f < sf + inf; f++) {
+                off = readUleb128(dex, off)[1];
+                off = readUleb128(dex, off)[1];
+            }
+            for (int m = 0; m < dm + vm; m++) {
+                off = readUleb128(dex, off)[1];
+                off = readUleb128(dex, off)[1];
+                u = readUleb128(dex, off); int codeOff = u[0]; off = u[1];
+                if (codeOff == 0) continue;
+                int insnsSize = readU32LE(dex, codeOff + 12);
+                int insnsBase = codeOff + 16;
+
+                boolean hasCpuInfo = false;
+                int pc = 0;
+                while (pc < insnsSize) {
+                    int w0 = readU16LE(dex, insnsBase + pc * 2);
+                    int op = w0 & 0xFF;
+                    int w = dalvikInsnWidth(dex, insnsBase + pc * 2);
+                    if (op == 0x1a && pc + 1 < insnsSize && readU16LE(dex, insnsBase + (pc + 1) * 2) == idxCpuInfo) {
+                        hasCpuInfo = true;
+                        break;
+                    }
+                    pc += Math.max(1, w);
+                }
+                if (!hasCpuInfo) continue;
+
+                pc = 0;
+                while (pc < insnsSize) {
+                    int w = Math.max(1, dalvikInsnWidth(dex, insnsBase + pc * 2));
+                    if (pc + 8 <= insnsSize) {
+                        int op0 = dex[insnsBase + pc * 2] & 0xFF;
+                        int strIdx = readU16LE(dex, insnsBase + (pc + 1) * 2);
+                        int op2 = dex[insnsBase + (pc + 2) * 2] & 0xFF;
+                        int methIdx = readU16LE(dex, insnsBase + (pc + 3) * 2);
+                        int w5 = readU16LE(dex, insnsBase + (pc + 5) * 2);
+                        int op5 = w5 & 0xFF;
+                        int vR = w5 >> 8;
+                        int w6 = readU16LE(dex, insnsBase + (pc + 6) * 2);
+                        int op6 = w6 & 0xFF;
+                        short rel = (short) readU16LE(dex, insnsBase + (pc + 7) * 2);
+                        if (op0 == 0x1a && featStrIdx.contains(strIdx)
+                                && op2 == 0x6e && stringContainsMethIds.contains(methIdx)
+                                && op5 == 0x0a
+                                && op6 == 0x38 && ((w6 >> 8) & 0xFF) == vR && rel > 0) {
+                            int patchOff = insnsBase + (pc + 6) * 2;
+                            dex[patchOff] = 0;
+                            dex[patchOff + 1] = 0;
+                            dex[patchOff + 2] = 0;
+                            dex[patchOff + 3] = 0;
+                            patched++;
+                        }
+                    }
+                    pc += w;
+                }
+            }
+        }
+
+        if (patched > 0) {
+            try {
+                MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+                sha1.update(dex, 32, dex.length - 32);
+                byte[] digest = sha1.digest();
+                System.arraycopy(digest, 0, dex, 12, 20);
+                Adler32 adler = new Adler32();
+                adler.update(dex, 12, dex.length - 12);
+                long sum = adler.getValue();
+                dex[8] = (byte) (sum & 0xFF);
+                dex[9] = (byte) ((sum >> 8) & 0xFF);
+                dex[10] = (byte) ((sum >> 16) & 0xFF);
+                dex[11] = (byte) ((sum >> 24) & 0xFF);
+            } catch (Exception ignored) {
+            }
+        }
+        return dex;
     }
 }

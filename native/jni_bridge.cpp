@@ -235,9 +235,17 @@ std::vector<jvalue> unbox_jni_args(JNIEnv* env, GuestThread& t, const std::strin
             std::memcpy(&jv.d, &bits, 8);
             if (mode == CallMode::Array) arr_va += 8;
         } else if (c == 'F') {
-            uint32_t bits = (mode == CallMode::Array) ? guest_read<uint32_t>(arr_va) : next_u32();
-            std::memcpy(&jv.f, &bits, 4);
-            if (mode == CallMode::Array) arr_va += 8;
+            if (mode == CallMode::Array) {
+                uint32_t bits = guest_read<uint32_t>(arr_va);
+                std::memcpy(&jv.f, &bits, 4);
+                arr_va += 8;
+            } else {
+                // C/C++ variadic promotion: float is promoted to 64-bit double (8-byte aligned on ARM32 AAPCS)
+                uint64_t dbits = next_u64();
+                double d = 0.0;
+                std::memcpy(&d, &dbits, 8);
+                jv.f = static_cast<jfloat>(d);
+            }
         } else {
             uint32_t v = (mode == CallMode::Array) ? guest_read<uint32_t>(arr_va) : next_u32();
             if (mode == CallMode::Array) arr_va += 8;

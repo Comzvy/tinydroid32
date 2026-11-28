@@ -25,6 +25,7 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <string>
 #include <sys/epoll.h>
 #include <sys/ptrace.h>
 #include <sys/ioctl.h>
@@ -34,6 +35,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sys/uio.h>
@@ -784,9 +786,74 @@ void hle_tmpnam(GuestThread& t) {
     }
 }
 
+// Synthetic ARMv7 + NEON /proc/cpuinfo so 32-bit NDK cpufeatures & FMOD detect VFPv3/NEON on ARM64 hosts.
+static int open_synthetic_cpuinfo_fd() {
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 8) ncpu = 8;
+
+    std::string body = "Processor\t: ARMv7 Processor rev 1 (v7l)\n";
+    for (long i = 0; i < ncpu; ++i) {
+        body += "processor\t: " + std::to_string(i) + "\n";
+        body += "BogoMIPS\t: 49.15\n";
+        body += "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae\n";
+        body += "CPU implementer\t: 0x41\n";
+        body += "CPU architecture: 7\n";
+        body += "CPU variant\t: 0x1\n";
+        body += "CPU part\t: 0xd03\n";
+        body += "CPU revision\t: 1\n\n";
+    }
+    body += "Hardware\t: Generic ARMv7\n";
+
+    auto write_all = [](int fd, const char* data, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, data + off, len - off);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                break;
+            }
+            off += static_cast<size_t>(w);
+        }
+    };
+
+#ifdef SYS_memfd_create
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "cpuinfo", 0x0001u /*MFD_CLOEXEC*/));
+    if (fd >= 0) {
+        write_all(fd, body.data(), body.size());
+        lseek(fd, 0, SEEK_SET);
+        return fd;
+    }
+#endif
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) == 0) {
+        write_all(pfd[1], body.data(), body.size());
+        close(pfd[1]);
+        return pfd[0];
+    }
+    return -1;
+}
+
 // Stdio file ops
 void hle_fopen(GuestThread& t) {
-    FILE* f = std::fopen(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)));
+    const char* path = guest_str(t.get_reg(0));
+    const char* mode = guest_str(t.get_reg(1));
+    if (path && mode && std::strcmp(path, "/proc/cpuinfo") == 0 && mode[0] == 'r') {
+        int fd = open_synthetic_cpuinfo_fd();
+        if (fd >= 0) {
+            FILE* f = fdopen(fd, "r");
+            if (!f) {
+                int err = errno;
+                close(fd);
+                set_guest_errno(t, err);
+                t.ret_u32(0);
+                return;
+            }
+            t.ret_u32(alloc_guest_file(f));
+            return;
+        }
+    }
+    FILE* f = std::fopen(path, mode);
     if (!f) set_guest_errno(t, errno);
     t.ret_u32(alloc_guest_file(f));
 }
@@ -977,7 +1044,15 @@ void hle_perror(GuestThread& t) { LOGE("perror: %s: %s", guest_str(t.get_reg(0))
 
 // ---------- File / FD / Dir / Stat ----------
 void hle_open(GuestThread& t) {
-    int r = open(guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<mode_t>(t.get_reg(2)));
+    const char* path = guest_str(t.get_reg(0));
+    int flags = static_cast<int>(t.get_reg(1));
+    if (path && std::strcmp(path, "/proc/cpuinfo") == 0 && (flags & O_ACCMODE) == O_RDONLY) {
+        int fd = open_synthetic_cpuinfo_fd();
+        if (fd < 0) set_guest_errno(t, errno);
+        t.ret_s32(fd);
+        return;
+    }
+    int r = open(path, flags, static_cast<mode_t>(t.get_reg(2)));
     if (r < 0) set_guest_errno(t, errno);
     t.ret_s32(r);
 }
@@ -1682,6 +1757,27 @@ void hle_dlerror(GuestThread& t) { t.ret_u32(0); }
 void hle_lrand48(GuestThread& t) { t.ret_s32(static_cast<int32_t>(lrand48())); }
 void hle_srand48(GuestThread& t) { srand48(static_cast<long>(static_cast<int32_t>(t.get_reg(0)))); }
 
+void hle_getauxval(GuestThread& t) {
+    uint32_t type = t.get_reg(0);
+    switch (type) {
+        case 16: /* AT_HWCAP */
+            t.ret_u32(0x001fb8d7u);
+            break;
+        case 26: /* AT_HWCAP2 */
+            t.ret_u32(0x0000001fu);
+            break;
+        case 6: /* AT_PAGESZ */
+            t.ret_u32(4096u);
+            break;
+        case 17: /* AT_CLKTCK */
+            t.ret_u32(100u);
+            break;
+        default:
+            t.ret_u32(0u);
+            break;
+    }
+}
+
 void hle_qsort(GuestThread& t) {
     uint32_t base = t.get_reg(0);
     uint32_t nmemb = t.get_reg(1);
@@ -2302,6 +2398,7 @@ void register_hle_libc() {
     register_hle_function("__android_log_vprint", hle_android_log_vprint);
 
     REG(fopen); REG(fdopen); REG(freopen); REG(tmpfile); REG(tmpnam); REG(popen); REG(pclose); REG(fclose);
+    register_hle_function("fopen64", hle_fopen);
     REG(fread); REG(fwrite); REG(fseek); REG(fseeko); REG(ftell); REG(ftello); REG(rewind);
     REG(fflush); REG(feof); REG(ferror); REG(fileno); REG(clearerr); REG(fgets); REG(fputc); REG(fputs);
     REG(getc); REG(putc); REG(putchar); REG(puts); REG(ungetc);
@@ -2309,6 +2406,7 @@ void register_hle_libc() {
     register_hle_function("__swbuf", hle_swbuf);
 
     REG(open); REG(close); REG(read); REG(write); REG(writev); REG(pread);
+    register_hle_function("open64", hle_open);
     REG(lseek); REG(fcntl); REG(ioctl); REG(fsync); REG(ftruncate);
     REG(access); REG(chmod); REG(fchmod); REG(fchown); REG(unlink); REG(remove);
     REG(rename); REG(mkdir); REG(rmdir); REG(chdir); REG(getcwd); REG(umask); REG(utimes);
@@ -2407,7 +2505,7 @@ void register_hle_libc() {
     register_hle_function("__gnu_Unwind_Find_exidx", hle_gnu_Unwind_Find_exidx);
 
     REG(dlopen); REG(dlsym); REG(dlclose); REG(dlerror);
-    REG(lrand48); REG(srand48); REG(qsort); REG(bsearch);
+    REG(lrand48); REG(srand48); REG(qsort); REG(bsearch); REG(getauxval);
 
     REG(pthread_mutexattr_init); REG(pthread_mutexattr_destroy); REG(pthread_mutexattr_settype);
     REG(pthread_mutex_init); REG(pthread_mutex_destroy); REG(pthread_mutex_lock);

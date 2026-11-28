@@ -1,0 +1,23 @@
+# Build outputs
+android/build/
+android/keystore/*.jks
+dist/
+build/
+
+# Compiled binaries & APKs
+*.apk
+*.unsigned
+*.aligned
+*.so
+*.o
+*.a
+
+# Screenshots & local test artifacts
+*.png
+*.jpg
+*.jpeg
+
+# Python & OS
+__pycache__/
+*.pyc
+.DS_Store

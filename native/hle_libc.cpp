@@ -1,0 +1,1929 @@
+#include "cpu_thread.h"
+#include "elf32_loader.h"
+#include "guest_mem.h"
+
+#include <android/log.h>
+#include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <cwchar>
+#include <cwctype>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mutex>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/time.h>
+#include <sys/times.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "TinyDroid32", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "TinyDroid32", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "TinyDroid32", __VA_ARGS__)
+
+namespace tinydroid32 {
+
+namespace {
+std::mutex g_data_sym_mutex;
+std::unordered_map<std::string, uint32_t> g_hle_data_syms;
+} // namespace
+
+void register_hle_data_symbol(const char* name, uint32_t guest_addr) {
+    std::lock_guard<std::mutex> lock(g_data_sym_mutex);
+    g_hle_data_syms[name] = guest_addr;
+}
+
+uint32_t find_hle_data_symbol(const char* name) {
+    std::lock_guard<std::mutex> lock(g_data_sym_mutex);
+    auto it = g_hle_data_syms.find(name);
+    return (it != g_hle_data_syms.end()) ? it->second : 0;
+}
+
+namespace {
+
+// ---------- Exact 32-bit Bionic ABI Structs ----------
+struct BionicStat32 {
+    uint64_t st_dev;
+    uint32_t __pad0;
+    uint32_t __st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint32_t __pad3;
+    int64_t  st_size;
+    uint32_t st_blksize;
+    uint64_t st_blocks;
+    uint32_t b_atime_sec;
+    uint32_t b_atime_nsec;
+    uint32_t b_mtime_sec;
+    uint32_t b_mtime_nsec;
+    uint32_t b_ctime_sec;
+    uint32_t b_ctime_nsec;
+    uint64_t st_ino;
+};
+static_assert(sizeof(BionicStat32) == 104, "BionicStat32 size mismatch");
+
+struct BionicDirent32 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[256];
+};
+
+struct BionicStatfs32 {
+    uint32_t f_type;
+    uint32_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    uint32_t f_namelen;
+    uint32_t f_frsize;
+    uint32_t f_flags;
+    uint32_t f_spare[4];
+};
+
+struct BionicTimeval32 { int32_t tv_sec; int32_t tv_usec; };
+struct BionicTimespec32 { int32_t tv_sec; int32_t tv_nsec; };
+struct BionicTm32 {
+    int32_t tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year;
+    int32_t tm_wday, tm_yday, tm_isdst;
+    int32_t tm_gmtoff;
+    uint32_t tm_zone;
+};
+
+struct BionicAddrinfo32 {
+    int32_t  ai_flags;
+    int32_t  ai_family;
+    int32_t  ai_socktype;
+    int32_t  ai_protocol;
+    uint32_t ai_addrlen;
+    uint32_t ai_canonname;
+    uint32_t ai_addr;
+    uint32_t ai_next;
+};
+
+static void fill_stat32(uint32_t dst_va, const struct stat& st) {
+    if (!dst_va) return;
+    BionicStat32 s{};
+    s.st_dev = st.st_dev;
+    s.__st_ino = static_cast<uint32_t>(st.st_ino);
+    s.st_mode = st.st_mode;
+    s.st_nlink = st.st_nlink;
+    s.st_uid = st.st_uid;
+    s.st_gid = st.st_gid;
+    s.st_rdev = st.st_rdev;
+    s.st_size = st.st_size;
+    s.st_blksize = static_cast<uint32_t>(st.st_blksize);
+    s.st_blocks = static_cast<uint64_t>(st.st_blocks);
+    s.b_atime_sec = static_cast<uint32_t>(st.st_atime);
+    s.b_atime_nsec = static_cast<uint32_t>(st.st_atim.tv_nsec);
+    s.b_mtime_sec = static_cast<uint32_t>(st.st_mtime);
+    s.b_mtime_nsec = static_cast<uint32_t>(st.st_mtim.tv_nsec);
+    s.b_ctime_sec = static_cast<uint32_t>(st.st_ctime);
+    s.b_ctime_nsec = static_cast<uint32_t>(st.st_ctim.tv_nsec);
+    s.st_ino = st.st_ino;
+    guest_write(dst_va, s);
+}
+
+static void tm_host_to_guest(uint32_t dst_va, const struct tm& t) {
+    BionicTm32 g{};
+    g.tm_sec = t.tm_sec; g.tm_min = t.tm_min; g.tm_hour = t.tm_hour;
+    g.tm_mday = t.tm_mday; g.tm_mon = t.tm_mon; g.tm_year = t.tm_year;
+    g.tm_wday = t.tm_wday; g.tm_yday = t.tm_yday; g.tm_isdst = t.tm_isdst;
+    g.tm_gmtoff = static_cast<int32_t>(t.tm_gmtoff);
+    g.tm_zone = guest_intern_string(t.tm_zone ? t.tm_zone : "UTC");
+    guest_write(dst_va, g);
+}
+
+static void tm_guest_to_host(uint32_t src_va, struct tm& t) {
+    BionicTm32 g = guest_read<BionicTm32>(src_va);
+    std::memset(&t, 0, sizeof(t));
+    t.tm_sec = g.tm_sec; t.tm_min = g.tm_min; t.tm_hour = g.tm_hour;
+    t.tm_mday = g.tm_mday; t.tm_mon = g.tm_mon; t.tm_year = g.tm_year;
+    t.tm_wday = g.tm_wday; t.tm_yday = g.tm_yday; t.tm_isdst = g.tm_isdst;
+    t.tm_gmtoff = g.tm_gmtoff;
+}
+
+inline void set_guest_errno(GuestThread& t, int err) {
+    t.guest_errno_ref() = static_cast<uint32_t>(err);
+    if (t.tls_base()) guest_write<int32_t>(t.tls_base() + 8, err);
+}
+constexpr uint32_t BIONIC_FILE_SIZE = 84;
+uint32_t g_sF_va = 0;
+std::mutex g_file_mutex;
+std::unordered_map<uint32_t, FILE*> g_file_map;
+
+static FILE* guest_to_file(uint32_t fp_va) {
+    if (!fp_va) return nullptr;
+    if (fp_va == g_sF_va) return stdin;
+    if (fp_va == g_sF_va + BIONIC_FILE_SIZE) return stdout;
+    if (fp_va == g_sF_va + 2 * BIONIC_FILE_SIZE) return stderr;
+    std::lock_guard<std::mutex> lock(g_file_mutex);
+    auto it = g_file_map.find(fp_va);
+    return (it != g_file_map.end()) ? it->second : nullptr;
+}
+
+static void sync_guest_file(uint32_t va, FILE* f) {
+    if (!va || !f) return;
+    int16_t flags = 0;
+    if (std::feof(f)) flags |= 0x0020;   // Bionic __SEOF
+    if (std::ferror(f)) flags |= 0x0040; // Bionic __SERR
+    guest_write<int16_t>(va + 12, flags);
+    guest_write<int16_t>(va + 14, static_cast<int16_t>(fileno(f)));
+}
+
+static uint32_t alloc_guest_file(FILE* f) {
+    if (!f) return 0;
+    uint32_t va = guest_malloc(BIONIC_FILE_SIZE);
+    if (!va) { std::fclose(f); return 0; }
+    std::memset(guest_to_host(va), 0, BIONIC_FILE_SIZE);
+    sync_guest_file(va, f);
+    std::lock_guard<std::mutex> lock(g_file_mutex);
+    g_file_map[va] = f;
+    return va;
+}
+
+// ---------- ARM32 AAPCS Varargs Reader ----------
+struct AapcsVaReader {
+    GuestThread& t;
+    uint32_t reg_idx = 0;
+    uint32_t stack_va = 0;
+    bool from_va_list = false;
+
+    // Direct call mode (start_reg = 0..4)
+    AapcsVaReader(GuestThread& thr, uint32_t start_reg) : t(thr), reg_idx(start_reg) {
+        stack_va = t.get_sp();
+        from_va_list = false;
+    }
+
+    // va_list mode (ARM32 AAPCS: va_list is just `uint32_t __ap`)
+    static AapcsVaReader from_valist(GuestThread& thr, uint32_t va_ap) {
+        AapcsVaReader r(thr, 4);
+        r.stack_va = va_ap;
+        r.from_va_list = true;
+        return r;
+    }
+
+    uint32_t next_u32() {
+        if (!from_va_list && reg_idx < 4) {
+            return t.get_reg(reg_idx++);
+        }
+        uint32_t v = guest_read<uint32_t>(stack_va);
+        stack_va += 4;
+        return v;
+    }
+
+    uint64_t next_u64() {
+        if (!from_va_list && reg_idx < 4) {
+            if (reg_idx & 1u) ++reg_idx; // 8-byte alignment in registers
+            if (reg_idx <= 2) {
+                uint64_t lo = t.get_reg(reg_idx++);
+                uint64_t hi = t.get_reg(reg_idx++);
+                return lo | (hi << 32);
+            }
+            reg_idx = 4; // spill to stack
+        }
+        if (stack_va & 7u) stack_va += 4; // 8-byte alignment on stack
+        uint64_t v = guest_read<uint64_t>(stack_va);
+        stack_va += 8;
+        return v;
+    }
+
+    double next_f64() {
+        uint64_t bits = next_u64();
+        double d;
+        std::memcpy(&d, &bits, 8);
+        return d;
+    }
+};
+
+static int guest_vsnprintf_core(char* out, size_t out_sz, const char* fmt, AapcsVaReader va) {
+    if (!fmt) return 0;
+    size_t pos = 0;
+    auto emit = [&](const char* s, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (out && pos + 1 < out_sz) out[pos] = s[i];
+            ++pos;
+        }
+    };
+    auto emit_ch = [&](char c) {
+        if (out && pos + 1 < out_sz) out[pos] = c;
+        ++pos;
+    };
+
+    while (*fmt) {
+        if (*fmt != '%') {
+            emit_ch(*fmt++);
+            continue;
+        }
+        const char* spec_start = fmt++;
+        if (*fmt == '%') { emit_ch(*fmt++); continue; }
+
+        char spec[64];
+        size_t si = 0;
+        spec[si++] = '%';
+
+        // flags
+        while (*fmt && std::strchr("-+ #0", *fmt) && si < 50) spec[si++] = *fmt++;
+        // width
+        if (*fmt == '*') {
+            int w = static_cast<int>(va.next_u32());
+            si += static_cast<size_t>(std::snprintf(spec + si, sizeof(spec) - si, "%d", w));
+            ++fmt;
+        } else {
+            while (*fmt >= '0' && *fmt <= '9' && si < 50) spec[si++] = *fmt++;
+        }
+        // precision
+        if (*fmt == '.') {
+            spec[si++] = *fmt++;
+            if (*fmt == '*') {
+                int p = static_cast<int>(va.next_u32());
+                si += static_cast<size_t>(std::snprintf(spec + si, sizeof(spec) - si, "%d", p));
+                ++fmt;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9' && si < 50) spec[si++] = *fmt++;
+            }
+        }
+        // length modifier
+        int len_mod = 0; // 1=h, 2=hh, 3=l, 4=ll, 5=z
+        if (*fmt == 'h') {
+            spec[si++] = *fmt++;
+            if (*fmt == 'h') { spec[si++] = *fmt++; len_mod = 2; }
+            else len_mod = 1;
+        } else if (*fmt == 'l') {
+            spec[si++] = *fmt++;
+            if (*fmt == 'l') { spec[si++] = *fmt++; len_mod = 4; }
+            else len_mod = 3;
+        } else if (*fmt == 'z' || *fmt == 'j' || *fmt == 't') {
+            spec[si++] = *fmt++;
+            len_mod = 3;
+        }
+        if (!*fmt) break;
+        char conv = *fmt++;
+        spec[si++] = conv;
+        spec[si] = '\0';
+
+        char tmp[512];
+        if (conv == 's') {
+            uint32_t s_va = va.next_u32();
+            const char* s = s_va ? guest_str(s_va) : "(null)";
+            int n = std::snprintf(nullptr, 0, spec, s);
+            if (n > 0) {
+                if (n < static_cast<int>(sizeof(tmp))) {
+                    std::snprintf(tmp, sizeof(tmp), spec, s);
+                    emit(tmp, static_cast<size_t>(n));
+                } else {
+                    std::vector<char> big(static_cast<size_t>(n) + 1);
+                    std::snprintf(big.data(), big.size(), spec, s);
+                    emit(big.data(), static_cast<size_t>(n));
+                }
+            }
+        } else if (conv == 'p') {
+            uint32_t p = va.next_u32();
+            int n = std::snprintf(tmp, sizeof(tmp), "0x%x", p);
+            if (n > 0) emit(tmp, static_cast<size_t>(n));
+        } else if (conv == 'n') {
+            uint32_t ptr_va = va.next_u32();
+            if (ptr_va) guest_write<int32_t>(ptr_va, static_cast<int32_t>(pos));
+        } else if (std::strchr("fFeEgGaA", conv)) {
+            double d = va.next_f64();
+            int n = std::snprintf(tmp, sizeof(tmp), spec, d);
+            if (n > 0) emit(tmp, static_cast<size_t>(n));
+        } else if (len_mod == 4) {
+            uint64_t v = va.next_u64();
+            int n = std::snprintf(tmp, sizeof(tmp), spec, v);
+            if (n > 0) emit(tmp, static_cast<size_t>(n));
+        } else {
+            uint32_t v = va.next_u32();
+            int n = std::snprintf(tmp, sizeof(tmp), spec, v);
+            if (n > 0) emit(tmp, static_cast<size_t>(n));
+        }
+        (void)spec_start;
+    }
+    if (out && out_sz > 0) {
+        out[pos < out_sz ? pos : out_sz - 1] = '\0';
+    }
+    return static_cast<int>(pos);
+}
+
+// ---------- Memory & String HLE ----------
+void hle_malloc(GuestThread& t) { t.ret_u32(guest_malloc(t.get_reg(0))); }
+void hle_calloc(GuestThread& t) { t.ret_u32(guest_calloc(t.get_reg(0), t.get_reg(1))); }
+void hle_realloc(GuestThread& t) { t.ret_u32(guest_realloc(t.get_reg(0), t.get_reg(1))); }
+void hle_free(GuestThread& t) { guest_free(t.get_reg(0)); }
+void hle_strdup(GuestThread& t) { t.ret_u32(guest_strdup(guest_str(t.get_reg(0)))); }
+
+void hle_mmap(GuestThread& t) {
+    uint32_t len = t.get_reg(1);
+    int prot = static_cast<int>(t.get_reg(2));
+    int flags = static_cast<int>(t.get_reg(3));
+    int fd = static_cast<int>(guest_read<int32_t>(t.get_sp()));
+    int32_t off = guest_read<int32_t>(t.get_sp() + 4);
+    uint32_t r = guest_mmap(t.get_reg(0), len, prot, flags, fd, off);
+    if (r == static_cast<uint32_t>(-1)) set_guest_errno(t, errno);
+    t.ret_u32(r);
+}
+void hle_munmap(GuestThread& t) { int r = guest_munmap(t.get_reg(0), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_mremap(GuestThread& t) {
+    uint32_t r = guest_mremap(t.get_reg(0), t.get_reg(1), t.get_reg(2), static_cast<int>(t.get_reg(3)));
+    if (r == static_cast<uint32_t>(-1)) set_guest_errno(t, errno);
+    t.ret_u32(r);
+}
+void hle_mlock(GuestThread& t) { int r = mlock(guest_to_host_const(t.get_reg(0)), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_munlock(GuestThread& t) { int r = munlock(guest_to_host_const(t.get_reg(0)), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+
+void hle_memcpy(GuestThread& t) { std::memcpy(guest_to_host(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_memmove(GuestThread& t) { std::memmove(guest_to_host(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_memset(GuestThread& t) { std::memset(guest_to_host(t.get_reg(0)), static_cast<int>(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_memchr(GuestThread& t) { t.ret_u32(host_to_guest(std::memchr(guest_to_host_const(t.get_reg(0)), static_cast<int>(t.get_reg(1)), t.get_reg(2)))); }
+void hle_memcmp(GuestThread& t) { t.ret_s32(std::memcmp(guest_to_host_const(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2))); }
+
+void hle_strlen(GuestThread& t) { const char* s = guest_str(t.get_reg(0)); t.ret_u32(s ? static_cast<uint32_t>(std::strlen(s)) : 0); }
+void hle_strcpy(GuestThread& t) { std::strcpy(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1))); t.ret_u32(t.get_reg(0)); }
+void hle_strncpy(GuestThread& t) { std::strncpy(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_strcat(GuestThread& t) { std::strcat(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1))); t.ret_u32(t.get_reg(0)); }
+void hle_strlcat(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(strlcat(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)))); }
+void hle_strcmp(GuestThread& t) { t.ret_s32(std::strcmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)))); }
+void hle_strncmp(GuestThread& t) { t.ret_s32(std::strncmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2))); }
+void hle_strcasecmp(GuestThread& t) { t.ret_s32(strcasecmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)))); }
+void hle_strncasecmp(GuestThread& t) { t.ret_s32(strncasecmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2))); }
+void hle_strchr(GuestThread& t) { t.ret_u32(host_to_guest(std::strchr(guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1))))); }
+void hle_strrchr(GuestThread& t) { t.ret_u32(host_to_guest(std::strrchr(guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1))))); }
+void hle_strstr(GuestThread& t) { t.ret_u32(host_to_guest(std::strstr(guest_str(t.get_reg(0)), guest_str(t.get_reg(1))))); }
+void hle_strpbrk(GuestThread& t) { t.ret_u32(host_to_guest(std::strpbrk(guest_str(t.get_reg(0)), guest_str(t.get_reg(1))))); }
+void hle_strcoll(GuestThread& t) { t.ret_s32(std::strcoll(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)))); }
+void hle_strxfrm(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::strxfrm(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)))); }
+void hle_strtok(GuestThread& t) { t.ret_u32(host_to_guest(std::strtok(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1))))); }
+void hle_strtok_r(GuestThread& t) {
+    uint32_t save_va = t.get_reg(2);
+    char* save = save_va ? guest_str_mut(guest_read<uint32_t>(save_va)) : nullptr;
+    char* res = strtok_r(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), &save);
+    if (save_va) guest_write<uint32_t>(save_va, host_to_guest(save));
+    t.ret_u32(host_to_guest(res));
+}
+void hle_strerror(GuestThread& t) {
+    static thread_local uint32_t err_buf = 0;
+    if (!err_buf) err_buf = guest_malloc(256);
+    std::snprintf(guest_str_mut(err_buf), 256, "%s", std::strerror(static_cast<int>(t.get_reg(0))));
+    t.ret_u32(err_buf);
+}
+void hle_strerror_r(GuestThread& t) {
+    char* buf = guest_str_mut(t.get_reg(1));
+    uint32_t sz = t.get_reg(2);
+    if (buf && sz) std::snprintf(buf, sz, "%s", std::strerror(static_cast<int>(t.get_reg(0))));
+    t.ret_s32(0);
+}
+
+void hle_atoi(GuestThread& t) { t.ret_s32(std::atoi(guest_str(t.get_reg(0)))); }
+void hle_atol(GuestThread& t) { t.ret_s32(static_cast<int32_t>(std::atol(guest_str(t.get_reg(0))))); }
+void hle_strtol(GuestThread& t) {
+    char* end = nullptr;
+    long v = std::strtol(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2)));
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_s32(static_cast<int32_t>(v));
+}
+void hle_strtoul(GuestThread& t) {
+    char* end = nullptr;
+    unsigned long v = std::strtoul(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2)));
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_u32(static_cast<uint32_t>(v));
+}
+void hle_strtoll(GuestThread& t) {
+    char* end = nullptr;
+    long long v = std::strtoll(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2)));
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_u64(static_cast<uint64_t>(v));
+}
+void hle_strtod(GuestThread& t) {
+    char* end = nullptr;
+    double v = std::strtod(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr);
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_f64(v);
+}
+
+// Ctype & wide char
+void hle_isalnum(GuestThread& t) { t.ret_s32(std::isalnum(static_cast<int>(t.get_reg(0)))); }
+void hle_isalpha(GuestThread& t) { t.ret_s32(std::isalpha(static_cast<int>(t.get_reg(0)))); }
+void hle_isgraph(GuestThread& t) { t.ret_s32(std::isgraph(static_cast<int>(t.get_reg(0)))); }
+void hle_islower(GuestThread& t) { t.ret_s32(std::islower(static_cast<int>(t.get_reg(0)))); }
+void hle_isprint(GuestThread& t) { t.ret_s32(std::isprint(static_cast<int>(t.get_reg(0)))); }
+void hle_isspace(GuestThread& t) { t.ret_s32(std::isspace(static_cast<int>(t.get_reg(0)))); }
+void hle_isupper(GuestThread& t) { t.ret_s32(std::isupper(static_cast<int>(t.get_reg(0)))); }
+void hle_isxdigit(GuestThread& t) { t.ret_s32(std::isxdigit(static_cast<int>(t.get_reg(0)))); }
+void hle_tolower(GuestThread& t) { t.ret_s32(std::tolower(static_cast<int>(t.get_reg(0)))); }
+void hle_toupper(GuestThread& t) { t.ret_s32(std::toupper(static_cast<int>(t.get_reg(0)))); }
+void hle_iswctype(GuestThread& t) { t.ret_s32(std::iswctype(t.get_reg(0), t.get_reg(1))); }
+void hle_wctype(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::wctype(guest_str(t.get_reg(0))))); }
+void hle_towlower(GuestThread& t) { t.ret_u32(std::towlower(t.get_reg(0))); }
+void hle_towupper(GuestThread& t) { t.ret_u32(std::towupper(t.get_reg(0))); }
+void hle_btowc(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::btowc(static_cast<int>(t.get_reg(0))))); }
+void hle_wctob(GuestThread& t) { t.ret_s32(std::wctob(t.get_reg(0))); }
+void hle_mbrtowc(GuestThread& t) {
+    t.ret_u32(static_cast<uint32_t>(std::mbrtowc(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))),
+                                                  guest_str(t.get_reg(1)), t.get_reg(2),
+                                                  static_cast<mbstate_t*>(guest_to_host(t.get_reg(3))))));
+}
+void hle_wcrtomb(GuestThread& t) {
+    t.ret_u32(static_cast<uint32_t>(std::wcrtomb(guest_str_mut(t.get_reg(0)), t.get_reg(1),
+                                                  static_cast<mbstate_t*>(guest_to_host(t.get_reg(2))))));
+}
+void hle_mbstowcs(GuestThread& t) {
+    t.ret_u32(static_cast<uint32_t>(std::mbstowcs(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))),
+                                                   guest_str(t.get_reg(1)), t.get_reg(2))));
+}
+void hle_wcscmp(GuestThread& t) { t.ret_s32(std::wcscmp(static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))))); }
+void hle_wcscoll(GuestThread& t) { t.ret_s32(std::wcscoll(static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))))); }
+void hle_wcscpy(GuestThread& t) { std::wcscpy(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1)))); t.ret_u32(t.get_reg(0)); }
+void hle_wcslen(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::wcslen(static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0)))))); }
+void hle_wcsxfrm(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::wcsxfrm(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2)))); }
+void hle_wcsftime(GuestThread& t) {
+    struct tm ht; tm_guest_to_host(t.get_reg(3), ht);
+    t.ret_u32(static_cast<uint32_t>(std::wcsftime(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), t.get_reg(1), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(2))), &ht)));
+}
+void hle_wmemchr(GuestThread& t) { t.ret_u32(host_to_guest(std::wmemchr(static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0))), t.get_reg(1), t.get_reg(2)))); }
+void hle_wmemcmp(GuestThread& t) { t.ret_s32(std::wmemcmp(static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2))); }
+void hle_wmemcpy(GuestThread& t) { std::wmemcpy(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_wmemmove(GuestThread& t) { std::wmemmove(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+void hle_wmemset(GuestThread& t) { std::wmemset(static_cast<wchar_t*>(guest_to_host(t.get_reg(0))), t.get_reg(1), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+
+// ---------- Format & Log & Stdio ----------
+void hle_vsnprintf(GuestThread& t) {
+    t.ret_s32(guest_vsnprintf_core(guest_str_mut(t.get_reg(0)), t.get_reg(1), guest_str(t.get_reg(2)),
+                                   AapcsVaReader::from_valist(t, t.get_reg(3))));
+}
+void hle_snprintf(GuestThread& t) {
+    t.ret_s32(guest_vsnprintf_core(guest_str_mut(t.get_reg(0)), t.get_reg(1), guest_str(t.get_reg(2)),
+                                   AapcsVaReader(t, 3)));
+}
+void hle_vsprintf(GuestThread& t) {
+    t.ret_s32(guest_vsnprintf_core(guest_str_mut(t.get_reg(0)), 0x7FFFFFFFu, guest_str(t.get_reg(1)),
+                                   AapcsVaReader::from_valist(t, t.get_reg(2))));
+}
+void hle_sprintf(GuestThread& t) {
+    t.ret_s32(guest_vsnprintf_core(guest_str_mut(t.get_reg(0)), 0x7FFFFFFFu, guest_str(t.get_reg(1)),
+                                   AapcsVaReader(t, 2)));
+}
+void hle_vfprintf(GuestThread& t) {
+    char buf[2048];
+    int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(1)), AapcsVaReader::from_valist(t, t.get_reg(2)));
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    if (f == stderr || f == stdout) LOGE("[guest %s] %s", f == stderr ? "stderr" : "stdout", buf);
+    else if (f && n > 0) {
+        std::fwrite(buf, 1, static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)), f);
+        sync_guest_file(va, f);
+    }
+    t.ret_s32(n);
+}
+void hle_fprintf(GuestThread& t) {
+    char buf[2048];
+    int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(1)), AapcsVaReader(t, 2));
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    if (f == stderr || f == stdout) LOGE("[guest %s] %s", f == stderr ? "stderr" : "stdout", buf);
+    else if (f && n > 0) {
+        std::fwrite(buf, 1, static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)), f);
+        sync_guest_file(va, f);
+    }
+    t.ret_s32(n);
+}
+void hle_printf(GuestThread& t) {
+    char buf[2048];
+    int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(0)), AapcsVaReader(t, 1));
+    if (n > 0) LOGI("[guest] %s", buf);
+    t.ret_s32(n);
+}
+void hle_android_log_print(GuestThread& t) {
+    char buf[1024];
+    int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(2)), AapcsVaReader(t, 3));
+    __android_log_write(static_cast<int>(t.get_reg(0)), guest_str(t.get_reg(1)), buf);
+    t.ret_s32(n);
+}
+void hle_android_log_vprint(GuestThread& t) {
+    char buf[1024];
+    int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(2)), AapcsVaReader::from_valist(t, t.get_reg(3)));
+    __android_log_write(static_cast<int>(t.get_reg(0)), guest_str(t.get_reg(1)), buf);
+    t.ret_s32(n);
+}
+void hle_swprintf(GuestThread& t) {
+    // Format into ASCII buffer and widen
+    char buf[1024];
+    wchar_t* dst = static_cast<wchar_t*>(guest_to_host(t.get_reg(0)));
+    uint32_t max_len = t.get_reg(1);
+    const wchar_t* wfmt = static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(2)));
+    char fmt[256]; size_t i = 0;
+    while (wfmt && wfmt[i] && i < 255) { fmt[i] = static_cast<char>(wfmt[i]); ++i; }
+    fmt[i] = '\0';
+    int n = guest_vsnprintf_core(buf, sizeof(buf), fmt, AapcsVaReader(t, 3));
+    if (dst && max_len > 0) {
+        uint32_t k = 0;
+        while (buf[k] && k + 1 < max_len) { dst[k] = static_cast<wchar_t>(buf[k]); ++k; }
+        dst[k] = 0;
+    }
+    t.ret_s32(n);
+}
+
+void hle_sscanf(GuestThread& t) {
+    const char* src = guest_str(t.get_reg(0));
+    const char* fmt = guest_str(t.get_reg(1));
+    if (!src || !fmt) { t.ret_s32(-1); return; }
+    AapcsVaReader va(t, 2);
+    std::vector<void*> ptrs;
+    // Count % specifiers (not %%)
+    for (const char* p = fmt; *p; ++p) {
+        if (*p == '%') {
+            ++p;
+            if (*p == '%') continue;
+            if (*p == '*') continue;
+            ptrs.push_back(guest_to_host(va.next_u32()));
+        }
+    }
+    // Support up to 8 output pointers
+    auto g = [&](size_t idx) -> void* { return idx < ptrs.size() ? ptrs[idx] : nullptr; };
+    int r = std::sscanf(src, fmt, g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+    t.ret_s32(r);
+}
+
+// Stdio file ops
+void hle_fopen(GuestThread& t) {
+    FILE* f = std::fopen(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)));
+    if (!f) set_guest_errno(t, errno);
+    t.ret_u32(alloc_guest_file(f));
+}
+void hle_fdopen(GuestThread& t) {
+    FILE* f = fdopen(static_cast<int>(t.get_reg(0)), guest_str(t.get_reg(1)));
+    if (!f) set_guest_errno(t, errno);
+    t.ret_u32(alloc_guest_file(f));
+}
+void hle_popen(GuestThread& t) {
+    FILE* f = popen(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)));
+    if (!f) set_guest_errno(t, errno);
+    t.ret_u32(alloc_guest_file(f));
+}
+void hle_pclose(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? pclose(f) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    { std::lock_guard<std::mutex> lock(g_file_mutex); g_file_map.erase(va); }
+    guest_free(va);
+    t.ret_s32(r);
+}
+void hle_fclose(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fclose(f) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    if (va >= GUEST_HEAP_BASE) {
+        { std::lock_guard<std::mutex> lock(g_file_mutex); g_file_map.erase(va); }
+        guest_free(va);
+    }
+    t.ret_s32(r);
+}
+void hle_fread(GuestThread& t) {
+    uint32_t va = t.get_reg(3);
+    FILE* f = guest_to_file(va);
+    uint32_t r = f ? static_cast<uint32_t>(std::fread(guest_to_host(t.get_reg(0)), t.get_reg(1), t.get_reg(2), f)) : 0;
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(r);
+}
+void hle_fwrite(GuestThread& t) {
+    uint32_t va = t.get_reg(3);
+    FILE* f = guest_to_file(va);
+    const void* ptr = guest_to_host_const(t.get_reg(0));
+    uint32_t sz = t.get_reg(1), cnt = t.get_reg(2);
+    if ((f == stderr || f == stdout) && ptr && sz * cnt > 0) {
+        std::string s(static_cast<const char*>(ptr), std::min<size_t>(sz * cnt, 1024));
+        LOGE("[guest %s] %s", f == stderr ? "stderr" : "stdout", s.c_str());
+        t.ret_u32(cnt);
+        return;
+    }
+    uint32_t r = f ? static_cast<uint32_t>(std::fwrite(ptr, sz, cnt, f)) : 0;
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(r);
+}
+void hle_fseek(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fseek(f, static_cast<int32_t>(t.get_reg(1)), static_cast<int>(t.get_reg(2))) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_fseeko(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fseek(f, static_cast<int32_t>(t.get_reg(1)), static_cast<int>(t.get_reg(2))) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_ftell(GuestThread& t) {
+    FILE* f = guest_to_file(t.get_reg(0));
+    long r = f ? std::ftell(f) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_ftello(GuestThread& t) {
+    FILE* f = guest_to_file(t.get_reg(0));
+    long r = f ? std::ftell(f) : -1;
+    if (r < 0) set_guest_errno(t, f ? errno : EBADF);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_fflush(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = va ? guest_to_file(va) : nullptr;
+    int r = std::fflush(f);
+    if (r != 0) set_guest_errno(t, errno);
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_feof(GuestThread& t) { FILE* f = guest_to_file(t.get_reg(0)); t.ret_s32(f ? std::feof(f) : 1); }
+void hle_ferror(GuestThread& t) { FILE* f = guest_to_file(t.get_reg(0)); t.ret_s32(f ? std::ferror(f) : 1); }
+void hle_fileno(GuestThread& t) {
+    FILE* f = guest_to_file(t.get_reg(0));
+    int r = f ? fileno(f) : -1;
+    if (r < 0) set_guest_errno(t, EBADF);
+    t.ret_s32(r);
+}
+void hle_clearerr(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    if (f) { std::clearerr(f); sync_guest_file(va, f); }
+}
+void hle_fgets(GuestThread& t) {
+    uint32_t va = t.get_reg(2);
+    FILE* f = guest_to_file(va);
+    char* r = f ? std::fgets(guest_str_mut(t.get_reg(0)), static_cast<int>(t.get_reg(1)), f) : nullptr;
+    if (!r && f && std::ferror(f)) set_guest_errno(t, errno);
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(r ? t.get_reg(0) : 0);
+}
+void hle_fputc(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fputc(static_cast<int>(t.get_reg(0)), f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_fputs(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    const char* s = guest_str(t.get_reg(0));
+    if (f == stderr || f == stdout) { LOGE("[guest %s] %s", f == stderr ? "stderr" : "stdout", s ? s : ""); t.ret_s32(0); return; }
+    int r = f ? std::fputs(s, f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_getc(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fgetc(f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_putc(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fputc(static_cast<int>(t.get_reg(0)), f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_putchar(GuestThread& t) { t.ret_s32(std::putchar(static_cast<int>(t.get_reg(0)))); }
+void hle_puts(GuestThread& t) { LOGI("[guest] %s", guest_str(t.get_reg(0))); t.ret_s32(0); }
+void hle_ungetc(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::ungetc(static_cast<int>(t.get_reg(0)), f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_getwc(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    wint_t r = f ? std::fgetwc(f) : WEOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(static_cast<uint32_t>(r));
+}
+void hle_putwc(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    wint_t r = f ? std::fputwc(t.get_reg(0), f) : WEOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(static_cast<uint32_t>(r));
+}
+void hle_ungetwc(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    wint_t r = f ? std::ungetwc(t.get_reg(0), f) : WEOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_u32(static_cast<uint32_t>(r));
+}
+void hle_setvbuf(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::setvbuf(f, guest_str_mut(t.get_reg(1)), static_cast<int>(t.get_reg(2)), t.get_reg(3)) : -1;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_swbuf(GuestThread& t) {
+    uint32_t va = t.get_reg(1);
+    FILE* f = guest_to_file(va);
+    int r = f ? std::fputc(static_cast<int>(t.get_reg(0)), f) : EOF;
+    if (f) sync_guest_file(va, f);
+    t.ret_s32(r);
+}
+void hle_perror(GuestThread& t) { LOGE("perror: %s: %s", guest_str(t.get_reg(0)), std::strerror(t.guest_errno_ref())); }
+
+// ---------- File / FD / Dir / Stat ----------
+void hle_open(GuestThread& t) {
+    int r = open(guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<mode_t>(t.get_reg(2)));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_close(GuestThread& t) { int r = close(static_cast<int>(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_read(GuestThread& t) { ssize_t r = read(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_write(GuestThread& t) { ssize_t r = write(static_cast<int>(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_writev(GuestThread& t) {
+    int fd = static_cast<int>(t.get_reg(0));
+    uint32_t iov_va = t.get_reg(1);
+    int iovcnt = static_cast<int>(t.get_reg(2));
+    if (iovcnt <= 0 || iovcnt > 1024) { t.ret_s32(-1); return; }
+    std::vector<iovec> hiov(iovcnt);
+    for (int i = 0; i < iovcnt; ++i) {
+        uint32_t base = guest_read<uint32_t>(iov_va + i * 8);
+        uint32_t len = guest_read<uint32_t>(iov_va + i * 8 + 4);
+        hiov[i] = {guest_to_host(base), len};
+    }
+    ssize_t r = writev(fd, hiov.data(), iovcnt);
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_pread(GuestThread& t) {
+    ssize_t r = pread(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2), static_cast<off_t>(static_cast<int32_t>(t.get_reg(3))));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_lseek(GuestThread& t) { off_t r = lseek(static_cast<int>(t.get_reg(0)), static_cast<int32_t>(t.get_reg(1)), static_cast<int>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_fcntl(GuestThread& t) {
+    int fd = static_cast<int>(t.get_reg(0));
+    int cmd = static_cast<int>(t.get_reg(1));
+    uint32_t arg = t.get_reg(2);
+    if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+        struct BionicFlock32 {
+            int16_t l_type; int16_t l_whence; int32_t l_start; int32_t l_len; int32_t l_pid;
+        };
+        if (!arg) { set_guest_errno(t, EFAULT); t.ret_s32(-1); return; }
+        BionicFlock32 gf = guest_read<BionicFlock32>(arg);
+        struct flock hf{};
+        hf.l_type = gf.l_type; hf.l_whence = gf.l_whence;
+        hf.l_start = gf.l_start; hf.l_len = gf.l_len; hf.l_pid = gf.l_pid;
+        int r = fcntl(fd, cmd, &hf);
+        if (r < 0) set_guest_errno(t, errno);
+        else if (cmd == F_GETLK) {
+            gf.l_type = hf.l_type; gf.l_whence = hf.l_whence;
+            gf.l_start = static_cast<int32_t>(hf.l_start);
+            gf.l_len = static_cast<int32_t>(hf.l_len);
+            gf.l_pid = hf.l_pid;
+            guest_write(arg, gf);
+        }
+        t.ret_s32(r);
+        return;
+    }
+    if (cmd == 12 /* F_GETLK64 */ || cmd == 13 /* F_SETLK64 */ || cmd == 14 /* F_SETLKW64 */) {
+        struct BionicFlock64 {
+            int16_t l_type; int16_t l_whence; int32_t _pad; int64_t l_start; int64_t l_len; int32_t l_pid;
+        };
+        if (!arg) { set_guest_errno(t, EFAULT); t.ret_s32(-1); return; }
+        BionicFlock64 gf = guest_read<BionicFlock64>(arg);
+        struct flock hf{};
+        hf.l_type = gf.l_type; hf.l_whence = gf.l_whence;
+        hf.l_start = static_cast<off_t>(gf.l_start);
+        hf.l_len = static_cast<off_t>(gf.l_len);
+        hf.l_pid = gf.l_pid;
+        int hcmd = (cmd == 12) ? F_GETLK : (cmd == 13 ? F_SETLK : F_SETLKW);
+        int r = fcntl(fd, hcmd, &hf);
+        if (r < 0) set_guest_errno(t, errno);
+        else if (cmd == 12) {
+            gf.l_type = hf.l_type; gf.l_whence = hf.l_whence;
+            gf.l_start = hf.l_start; gf.l_len = hf.l_len; gf.l_pid = hf.l_pid;
+            guest_write(arg, gf);
+        }
+        t.ret_s32(r);
+        return;
+    }
+    int r = fcntl(fd, cmd, static_cast<int>(arg));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_ioctl(GuestThread& t) { int r = ioctl(static_cast<int>(t.get_reg(0)), static_cast<unsigned long>(t.get_reg(1)), guest_to_host(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_fsync(GuestThread& t) { int r = fsync(static_cast<int>(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_ftruncate(GuestThread& t) { int r = ftruncate(static_cast<int>(t.get_reg(0)), static_cast<int32_t>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_access(GuestThread& t) { int r = access(guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_chmod(GuestThread& t) { int r = chmod(guest_str(t.get_reg(0)), static_cast<mode_t>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_fchmod(GuestThread& t) { int r = fchmod(static_cast<int>(t.get_reg(0)), static_cast<mode_t>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_fchown(GuestThread& t) { int r = fchown(static_cast<int>(t.get_reg(0)), static_cast<uid_t>(t.get_reg(1)), static_cast<gid_t>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_unlink(GuestThread& t) { int r = unlink(guest_str(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_remove(GuestThread& t) { int r = std::remove(guest_str(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_rename(GuestThread& t) { int r = std::rename(guest_str(t.get_reg(0)), guest_str(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_mkdir(GuestThread& t) { int r = mkdir(guest_str(t.get_reg(0)), static_cast<mode_t>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_rmdir(GuestThread& t) { int r = rmdir(guest_str(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_chdir(GuestThread& t) { int r = chdir(guest_str(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_getcwd(GuestThread& t) { char* r = getcwd(guest_str_mut(t.get_reg(0)), t.get_reg(1)); if (!r) set_guest_errno(t, errno); t.ret_u32(r ? t.get_reg(0) : 0); }
+void hle_umask(GuestThread& t) { t.ret_u32(umask(static_cast<mode_t>(t.get_reg(0)))); }
+void hle_utimes(GuestThread& t) {
+    struct timeval tv[2]{};
+    if (t.get_reg(1)) {
+        BionicTimeval32 g0 = guest_read<BionicTimeval32>(t.get_reg(1));
+        BionicTimeval32 g1 = guest_read<BionicTimeval32>(t.get_reg(1) + 8);
+        tv[0] = {g0.tv_sec, g0.tv_usec}; tv[1] = {g1.tv_sec, g1.tv_usec};
+    }
+    int r = utimes(guest_str(t.get_reg(0)), t.get_reg(1) ? tv : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_pipe(GuestThread& t) { int r = pipe(static_cast<int*>(guest_to_host(t.get_reg(0)))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_poll(GuestThread& t) { int r = poll(static_cast<struct pollfd*>(guest_to_host(t.get_reg(0))), t.get_reg(1), static_cast<int>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_select(GuestThread& t) {
+    struct timeval tv{};
+    if (guest_read<uint32_t>(t.get_sp())) {
+        BionicTimeval32 g = guest_read<BionicTimeval32>(guest_read<uint32_t>(t.get_sp()));
+        tv = {g.tv_sec, g.tv_usec};
+    }
+    int r = select(static_cast<int>(t.get_reg(0)),
+                   static_cast<fd_set*>(guest_to_host(t.get_reg(1))),
+                   static_cast<fd_set*>(guest_to_host(t.get_reg(2))),
+                   static_cast<fd_set*>(guest_to_host(t.get_reg(3))),
+                   guest_read<uint32_t>(t.get_sp()) ? &tv : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_epoll_create(GuestThread& t) { int r = epoll_create(static_cast<int>(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_epoll_ctl(GuestThread& t) { int r = epoll_ctl(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<int>(t.get_reg(2)), static_cast<struct epoll_event*>(guest_to_host(t.get_reg(3)))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_epoll_wait(GuestThread& t) { int r = epoll_wait(static_cast<int>(t.get_reg(0)), static_cast<struct epoll_event*>(guest_to_host(t.get_reg(1))), static_cast<int>(t.get_reg(2)), static_cast<int>(t.get_reg(3))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+
+void hle_stat(GuestThread& t) {
+    struct stat st{};
+    int r = stat(guest_str(t.get_reg(0)), &st);
+    if (r == 0) fill_stat32(t.get_reg(1), st);
+    else set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_fstat(GuestThread& t) {
+    struct stat st{};
+    int r = fstat(static_cast<int>(t.get_reg(0)), &st);
+    if (r == 0) fill_stat32(t.get_reg(1), st);
+    else set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_statfs(GuestThread& t) {
+    struct statfs sf{};
+    int r = statfs(guest_str(t.get_reg(0)), &sf);
+    if (r == 0 && t.get_reg(1)) {
+        BionicStatfs32 g{};
+        g.f_type = static_cast<uint32_t>(sf.f_type);
+        g.f_bsize = static_cast<uint32_t>(sf.f_bsize);
+        g.f_blocks = sf.f_blocks; g.f_bfree = sf.f_bfree; g.f_bavail = sf.f_bavail;
+        g.f_files = sf.f_files; g.f_ffree = sf.f_ffree;
+        g.f_namelen = static_cast<uint32_t>(sf.f_namelen);
+        g.f_frsize = static_cast<uint32_t>(sf.f_frsize);
+        g.f_flags = static_cast<uint32_t>(sf.f_flags);
+        guest_write(t.get_reg(1), g);
+    } else if (r < 0) {
+        set_guest_errno(t, errno);
+    }
+    t.ret_s32(r);
+}
+
+std::mutex g_dir_mutex;
+struct GuestDir { DIR* dir; uint32_t dirent_va; };
+std::unordered_map<uint32_t, GuestDir> g_dir_map;
+
+void hle_opendir(GuestThread& t) {
+    DIR* d = opendir(guest_str(t.get_reg(0)));
+    if (!d) { set_guest_errno(t, errno); t.ret_u32(0); return; }
+    uint32_t h = guest_malloc(16);
+    uint32_t de = guest_malloc(sizeof(BionicDirent32));
+    { std::lock_guard<std::mutex> lock(g_dir_mutex); g_dir_map[h] = {d, de}; }
+    t.ret_u32(h);
+}
+void hle_readdir(GuestThread& t) {
+    DIR* d = nullptr; uint32_t de_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dir_mutex);
+        auto it = g_dir_map.find(t.get_reg(0));
+        if (it != g_dir_map.end()) { d = it->second.dir; de_va = it->second.dirent_va; }
+    }
+    if (!d) { t.ret_u32(0); return; }
+    struct dirent* e = readdir(d);
+    if (!e) { t.ret_u32(0); return; }
+    BionicDirent32 g{};
+    g.d_ino = e->d_ino; g.d_off = e->d_off; g.d_reclen = sizeof(BionicDirent32); g.d_type = e->d_type;
+    std::strncpy(g.d_name, e->d_name, sizeof(g.d_name) - 1);
+    guest_write(de_va, g);
+    t.ret_u32(de_va);
+}
+void hle_closedir(GuestThread& t) {
+    uint32_t h = t.get_reg(0);
+    DIR* d = nullptr; uint32_t de_va = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dir_mutex);
+        auto it = g_dir_map.find(h);
+        if (it != g_dir_map.end()) { d = it->second.dir; de_va = it->second.dirent_va; g_dir_map.erase(it); }
+    }
+    int r = d ? closedir(d) : -1;
+    if (r < 0) set_guest_errno(t, d ? errno : EBADF);
+    if (de_va) guest_free(de_va);
+    if (h) guest_free(h);
+    t.ret_s32(r);
+}
+void hle_mkstemp(GuestThread& t) {
+    int r = mkstemp(guest_str_mut(t.get_reg(0)));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+
+// ---------- Time / Env / Proc ----------
+void hle_time(GuestThread& t) {
+    time_t r = std::time(nullptr);
+    if (t.get_reg(0)) guest_write<int32_t>(t.get_reg(0), static_cast<int32_t>(r));
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_gettimeofday(GuestThread& t) {
+    struct timeval tv{};
+    int r = gettimeofday(&tv, nullptr);
+    if (r == 0 && t.get_reg(0)) {
+        BionicTimeval32 g{static_cast<int32_t>(tv.tv_sec), static_cast<int32_t>(tv.tv_usec)};
+        guest_write(t.get_reg(0), g);
+    }
+    t.ret_s32(r);
+}
+void hle_clock(GuestThread& t) { t.ret_s32(static_cast<int32_t>(std::clock())); }
+void hle_clock_gettime(GuestThread& t) {
+    struct timespec ts{};
+    int r = clock_gettime(static_cast<clockid_t>(t.get_reg(0)), &ts);
+    if (r == 0 && t.get_reg(1)) {
+        BionicTimespec32 g{static_cast<int32_t>(ts.tv_sec), static_cast<int32_t>(ts.tv_nsec)};
+        guest_write(t.get_reg(1), g);
+    }
+    t.ret_s32(r);
+}
+void hle_difftime(GuestThread& t) {
+    t.ret_f64(std::difftime(static_cast<time_t>(static_cast<int32_t>(t.get_reg(0))),
+                            static_cast<time_t>(static_cast<int32_t>(t.get_reg(1)))));
+}
+void hle_mktime(GuestThread& t) {
+    struct tm ht; tm_guest_to_host(t.get_reg(0), ht);
+    time_t r = std::mktime(&ht);
+    tm_host_to_guest(t.get_reg(0), ht);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_gmtime(GuestThread& t) {
+    static thread_local uint32_t tm_va = 0;
+    if (!tm_va) tm_va = guest_malloc(sizeof(BionicTm32));
+    time_t tt = static_cast<time_t>(guest_read<int32_t>(t.get_reg(0)));
+    struct tm ht{};
+    if (gmtime_r(&tt, &ht)) { tm_host_to_guest(tm_va, ht); t.ret_u32(tm_va); }
+    else t.ret_u32(0);
+}
+void hle_gmtime_r(GuestThread& t) {
+    time_t tt = static_cast<time_t>(guest_read<int32_t>(t.get_reg(0)));
+    struct tm ht{};
+    if (gmtime_r(&tt, &ht)) { tm_host_to_guest(t.get_reg(1), ht); t.ret_u32(t.get_reg(1)); }
+    else t.ret_u32(0);
+}
+void hle_localtime(GuestThread& t) {
+    static thread_local uint32_t tm_va = 0;
+    if (!tm_va) tm_va = guest_malloc(sizeof(BionicTm32));
+    time_t tt = static_cast<time_t>(guest_read<int32_t>(t.get_reg(0)));
+    struct tm ht{};
+    if (localtime_r(&tt, &ht)) { tm_host_to_guest(tm_va, ht); t.ret_u32(tm_va); }
+    else t.ret_u32(0);
+}
+void hle_localtime_r(GuestThread& t) {
+    time_t tt = static_cast<time_t>(guest_read<int32_t>(t.get_reg(0)));
+    struct tm ht{};
+    if (localtime_r(&tt, &ht)) { tm_host_to_guest(t.get_reg(1), ht); t.ret_u32(t.get_reg(1)); }
+    else t.ret_u32(0);
+}
+void hle_asctime(GuestThread& t) {
+    static thread_local uint32_t buf_va = 0;
+    if (!buf_va) buf_va = guest_malloc(64);
+    struct tm ht; tm_guest_to_host(t.get_reg(0), ht);
+    const char* s = std::asctime(&ht);
+    if (s) { std::strncpy(guest_str_mut(buf_va), s, 63); t.ret_u32(buf_va); }
+    else t.ret_u32(0);
+}
+void hle_strftime(GuestThread& t) {
+    struct tm ht; tm_guest_to_host(t.get_reg(3), ht);
+    t.ret_u32(static_cast<uint32_t>(std::strftime(guest_str_mut(t.get_reg(0)), t.get_reg(1), guest_str(t.get_reg(2)), &ht)));
+}
+void hle_strptime(GuestThread& t) {
+    struct tm ht{};
+    const char* s = guest_str(t.get_reg(0));
+    char* res = strptime(s, guest_str(t.get_reg(1)), &ht);
+    if (res) { tm_host_to_guest(t.get_reg(2), ht); t.ret_u32(t.get_reg(0) + static_cast<uint32_t>(res - s)); }
+    else t.ret_u32(0);
+}
+void hle_tzset(GuestThread&) { tzset(); }
+void hle_times(GuestThread& t) {
+    struct tms ht{};
+    clock_t r = times(&ht);
+    if (t.get_reg(0)) {
+        int32_t g[4] = {static_cast<int32_t>(ht.tms_utime), static_cast<int32_t>(ht.tms_stime),
+                        static_cast<int32_t>(ht.tms_cutime), static_cast<int32_t>(ht.tms_cstime)};
+        std::memcpy(guest_to_host(t.get_reg(0)), g, 16);
+    }
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_nanosleep(GuestThread& t) {
+    BionicTimespec32 req = guest_read<BionicTimespec32>(t.get_reg(0));
+    struct timespec hreq{req.tv_sec, req.tv_nsec}, hrem{};
+    int r = nanosleep(&hreq, t.get_reg(1) ? &hrem : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    if (t.get_reg(1)) {
+        BionicTimespec32 grem{static_cast<int32_t>(hrem.tv_sec), static_cast<int32_t>(hrem.tv_nsec)};
+        guest_write(t.get_reg(1), grem);
+    }
+    t.ret_s32(r);
+}
+void hle_usleep(GuestThread& t) { int r = usleep(t.get_reg(0)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_sleep(GuestThread& t) { t.ret_u32(sleep(t.get_reg(0))); }
+
+void hle_getenv(GuestThread& t) {
+    const char* v = std::getenv(guest_str(t.get_reg(0)));
+    t.ret_u32(v ? guest_intern_string(v) : 0);
+}
+void hle_setenv(GuestThread& t) { t.ret_s32(setenv(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)), static_cast<int>(t.get_reg(2)))); }
+void hle_unsetenv(GuestThread& t) { t.ret_s32(unsetenv(guest_str(t.get_reg(0)))); }
+void hle_setlocale(GuestThread& t) {
+    const char* r = std::setlocale(static_cast<int>(t.get_reg(0)), guest_str(t.get_reg(1)));
+    t.ret_u32(r ? guest_intern_string(r) : 0);
+}
+void hle_getpid(GuestThread& t) { t.ret_s32(getpid()); }
+void hle_gettid(GuestThread& t) { t.ret_s32(gettid()); }
+void hle_getuid(GuestThread& t) { t.ret_u32(getuid()); }
+void hle_geteuid(GuestThread& t) { t.ret_u32(geteuid()); }
+void hle_getgid(GuestThread& t) { t.ret_u32(getgid()); }
+void hle_getegid(GuestThread& t) { t.ret_u32(getegid()); }
+void hle_getpwuid(GuestThread& t) {
+    static uint32_t pw_va = 0;
+    if (!pw_va) {
+        struct BionicPasswd32 {
+            uint32_t pw_name, pw_passwd, pw_uid, pw_gid, pw_dir, pw_shell;
+        };
+        pw_va = guest_alloc_hle_data(sizeof(BionicPasswd32), 4);
+        BionicPasswd32 pw{
+            guest_intern_string("u0_a0"),
+            guest_intern_string("*"),
+            getuid(),
+            getgid(),
+            guest_intern_string("/sdcard"),
+            guest_intern_string("/system/bin/sh")
+        };
+        guest_write(pw_va, pw);
+    }
+    t.ret_u32(pw_va);
+}
+void hle_sysconf(GuestThread& t) { t.ret_s32(static_cast<int32_t>(sysconf(static_cast<int>(t.get_reg(0))))); }
+void hle_syslog(GuestThread&) {}
+
+// ---------- Network / Sockets ----------
+void hle_socket(GuestThread& t) { int r = socket(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<int>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_bind(GuestThread& t) { int r = bind(static_cast<int>(t.get_reg(0)), static_cast<const struct sockaddr*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_listen(GuestThread& t) { int r = listen(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_accept(GuestThread& t) {
+    socklen_t len = t.get_reg(2) ? guest_read<socklen_t>(t.get_reg(2)) : 0;
+    int r = accept(static_cast<int>(t.get_reg(0)), static_cast<struct sockaddr*>(guest_to_host(t.get_reg(1))), t.get_reg(2) ? &len : nullptr);
+    if (t.get_reg(2)) guest_write(t.get_reg(2), len);
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_connect(GuestThread& t) { int r = connect(static_cast<int>(t.get_reg(0)), static_cast<const struct sockaddr*>(guest_to_host_const(t.get_reg(1))), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_shutdown(GuestThread& t) { int r = shutdown(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_send(GuestThread& t) { ssize_t r = send(static_cast<int>(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2), static_cast<int>(t.get_reg(3))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_sendto(GuestThread& t) {
+    ssize_t r = sendto(static_cast<int>(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2),
+                       static_cast<int>(t.get_reg(3)),
+                       static_cast<const struct sockaddr*>(guest_to_host_const(guest_read<uint32_t>(t.get_sp()))),
+                       guest_read<socklen_t>(t.get_sp() + 4));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_sendmsg(GuestThread& t) { t.ret_s32(-1); }
+void hle_sendfile(GuestThread& t) {
+    off_t off = t.get_reg(2) ? guest_read<int32_t>(t.get_reg(2)) : 0;
+    ssize_t r = sendfile(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1)), t.get_reg(2) ? &off : nullptr, t.get_reg(3));
+    if (r < 0) set_guest_errno(t, errno);
+    if (t.get_reg(2)) guest_write<int32_t>(t.get_reg(2), static_cast<int32_t>(off));
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_recv(GuestThread& t) { ssize_t r = recv(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2), static_cast<int>(t.get_reg(3))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_recvfrom(GuestThread& t) {
+    uint32_t addr_va = guest_read<uint32_t>(t.get_sp());
+    uint32_t len_va = guest_read<uint32_t>(t.get_sp() + 4);
+    socklen_t len = len_va ? guest_read<socklen_t>(len_va) : 0;
+    ssize_t r = recvfrom(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2),
+                         static_cast<int>(t.get_reg(3)), static_cast<struct sockaddr*>(guest_to_host(addr_va)), len_va ? &len : nullptr);
+    if (len_va) guest_write(len_va, len);
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(static_cast<int32_t>(r));
+}
+void hle_recvmsg(GuestThread& t) { t.ret_s32(-1); }
+void hle_getsockopt(GuestThread& t) {
+    uint32_t len_va = guest_read<uint32_t>(t.get_sp());
+    socklen_t len = len_va ? guest_read<socklen_t>(len_va) : 0;
+    int r = getsockopt(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<int>(t.get_reg(2)),
+                       guest_to_host(t.get_reg(3)), len_va ? &len : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    if (len_va) guest_write(len_va, len);
+    t.ret_s32(r);
+}
+void hle_setsockopt(GuestThread& t) {
+    int r = setsockopt(static_cast<int>(t.get_reg(0)), static_cast<int>(t.get_reg(1)), static_cast<int>(t.get_reg(2)),
+                       guest_to_host_const(t.get_reg(3)), guest_read<socklen_t>(t.get_sp()));
+    if (r < 0) set_guest_errno(t, errno);
+    t.ret_s32(r);
+}
+void hle_getsockname(GuestThread& t) {
+    socklen_t len = t.get_reg(2) ? guest_read<socklen_t>(t.get_reg(2)) : 0;
+    int r = getsockname(static_cast<int>(t.get_reg(0)), static_cast<struct sockaddr*>(guest_to_host(t.get_reg(1))), t.get_reg(2) ? &len : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    if (t.get_reg(2)) guest_write(t.get_reg(2), len);
+    t.ret_s32(r);
+}
+void hle_getpeername(GuestThread& t) {
+    socklen_t len = t.get_reg(2) ? guest_read<socklen_t>(t.get_reg(2)) : 0;
+    int r = getpeername(static_cast<int>(t.get_reg(0)), static_cast<struct sockaddr*>(guest_to_host(t.get_reg(1))), t.get_reg(2) ? &len : nullptr);
+    if (r < 0) set_guest_errno(t, errno);
+    if (t.get_reg(2)) guest_write(t.get_reg(2), len);
+    t.ret_s32(r);
+}
+void hle_getaddrinfo(GuestThread& t) {
+    const char* node = guest_str(t.get_reg(0));
+    const char* service = guest_str(t.get_reg(1));
+    struct addrinfo hints{};
+    if (t.get_reg(2)) {
+        BionicAddrinfo32 gh = guest_read<BionicAddrinfo32>(t.get_reg(2));
+        hints.ai_flags = gh.ai_flags; hints.ai_family = gh.ai_family;
+        hints.ai_socktype = gh.ai_socktype; hints.ai_protocol = gh.ai_protocol;
+    }
+    struct addrinfo* res = nullptr;
+    int r = getaddrinfo(node, service, t.get_reg(2) ? &hints : nullptr, &res);
+    if (r == 0 && res) {
+        uint32_t head = 0, prev = 0;
+        for (struct addrinfo* cur = res; cur; cur = cur->ai_next) {
+            uint32_t ga = guest_malloc(sizeof(BionicAddrinfo32));
+            uint32_t sa = cur->ai_addr ? guest_malloc(static_cast<uint32_t>(cur->ai_addrlen)) : 0;
+            if (sa) std::memcpy(guest_to_host(sa), cur->ai_addr, cur->ai_addrlen);
+            BionicAddrinfo32 g{cur->ai_flags, cur->ai_family, cur->ai_socktype, cur->ai_protocol,
+                               static_cast<uint32_t>(cur->ai_addrlen),
+                               cur->ai_canonname ? guest_strdup(cur->ai_canonname) : 0, sa, 0};
+            guest_write(ga, g);
+            if (!head) head = ga;
+            if (prev) guest_write<uint32_t>(prev + offsetof(BionicAddrinfo32, ai_next), ga);
+            prev = ga;
+        }
+        guest_write<uint32_t>(t.get_reg(3), head);
+        freeaddrinfo(res);
+    }
+    t.ret_s32(r);
+}
+void hle_freeaddrinfo(GuestThread& t) {
+    uint32_t cur = t.get_reg(0);
+    while (cur) {
+        BionicAddrinfo32 g = guest_read<BionicAddrinfo32>(cur);
+        if (g.ai_canonname) guest_free(g.ai_canonname);
+        if (g.ai_addr) guest_free(g.ai_addr);
+        guest_free(cur);
+        cur = g.ai_next;
+    }
+}
+void hle_gethostbyname(GuestThread& t) { t.ret_u32(0); } // fallback to getaddrinfo if used
+void hle_gethostname(GuestThread& t) { int r = gethostname(guest_str_mut(t.get_reg(0)), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
+void hle_inet_addr(GuestThread& t) { t.ret_u32(inet_addr(guest_str(t.get_reg(0)))); }
+void hle_inet_ntoa(GuestThread& t) {
+    struct in_addr in{t.get_reg(0)};
+    t.ret_u32(guest_intern_string(inet_ntoa(in)));
+}
+
+// ---------- Math ----------
+static inline float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+static inline double u2d(uint32_t lo, uint32_t hi) { uint64_t u = lo | (uint64_t(hi) << 32); double d; std::memcpy(&d, &u, 8); return d; }
+
+#define MATH_F1(fn) void hle_##fn(GuestThread& t) { t.ret_f32(std::fn(u2f(t.get_reg(0)))); }
+#define MATH_F2(fn) void hle_##fn(GuestThread& t) { t.ret_f32(std::fn(u2f(t.get_reg(0)), u2f(t.get_reg(1)))); }
+#define MATH_D1(fn) void hle_##fn(GuestThread& t) { t.ret_f64(std::fn(u2d(t.get_reg(0), t.get_reg(1)))); }
+#define MATH_D2(fn) void hle_##fn(GuestThread& t) { t.ret_f64(std::fn(u2d(t.get_reg(0), t.get_reg(1)), u2d(t.get_reg(2), t.get_reg(3)))); }
+
+MATH_D1(acos) MATH_F1(acosf) MATH_D1(asin) MATH_F1(asinf) MATH_D1(atan)
+MATH_D2(atan2) MATH_F2(atan2f) MATH_D1(ceil) MATH_F1(ceilf)
+MATH_D1(cos) MATH_F1(cosf) MATH_D1(exp) MATH_F1(expf)
+MATH_D1(floor) MATH_F1(floorf) MATH_D2(fmod) MATH_F2(fmodf)
+MATH_D1(log) MATH_D1(log10) MATH_F1(logf)
+MATH_D2(pow) MATH_F2(powf) MATH_D1(sin) MATH_F1(sinf) MATH_D1(sinh)
+MATH_D1(sqrt) MATH_F1(sqrtf) MATH_D1(tan)
+void hle_ldexp(GuestThread& t) { t.ret_f64(std::ldexp(u2d(t.get_reg(0), t.get_reg(1)), static_cast<int>(t.get_reg(2)))); }
+void hle_modff(GuestThread& t) {
+    float ip = 0;
+    float r = std::modff(u2f(t.get_reg(0)), &ip);
+    if (t.get_reg(1)) guest_write(t.get_reg(1), ip);
+    t.ret_f32(r);
+}
+
+// ---------- Signals / Setjmp / Unwind / Dl / Qsort ----------
+void hle_abort(GuestThread& t) { LOGE("Guest called abort()"); t.DumpCrash("ABORT", t.get_lr()); t.Halt(); }
+void hle_exit(GuestThread& t) { LOGI("Guest called exit(%d)", static_cast<int>(t.get_reg(0))); t.Halt(); }
+void hle_raise(GuestThread& t) { LOGW("Guest called raise(%d)", static_cast<int>(t.get_reg(0))); t.ret_s32(0); }
+void hle_bsd_signal(GuestThread& t) { t.ret_u32(0); }
+void hle_sigaction(GuestThread& t) { t.ret_s32(0); }
+void hle_assert2(GuestThread& t) {
+    LOGE("Guest __assert2: %s:%d %s: %s", guest_str(t.get_reg(0)), static_cast<int>(t.get_reg(1)),
+         guest_str(t.get_reg(2)), guest_str(t.get_reg(3)));
+    t.Halt();
+}
+void hle_errno(GuestThread& t) { t.ret_u32(t.tls_base() + 8); }
+void hle_stack_chk_fail(GuestThread& t) { LOGE("Guest __stack_chk_fail!"); t.DumpCrash("STACK_CHK", t.get_lr()); t.Halt(); }
+void hle_cxa_atexit(GuestThread& t) { t.ret_s32(0); }
+void hle_cxa_finalize(GuestThread&) {}
+void hle_gnu_Unwind_Find_exidx(GuestThread& t) {
+    int32_t cnt = 0;
+    uint32_t va = find_exidx_for_pc(t.get_reg(0), &cnt);
+    if (t.get_reg(1)) guest_write(t.get_reg(1), cnt);
+    t.ret_u32(va);
+}
+
+void hle_setjmp(GuestThread& t) {
+    uint32_t buf = t.get_reg(0);
+    for (int i = 0; i < 8; ++i) {
+        guest_write<uint32_t>(buf + i * 4, t.get_reg(4 + i)); // r4..r11
+    }
+    guest_write<uint32_t>(buf + 32, t.get_sp());
+    guest_write<uint32_t>(buf + 36, t.get_lr());
+    for (int i = 0; i < 8; ++i) {
+        guest_write<uint64_t>(buf + 40 + i * 8, t.get_d_reg(8 + i)); // d8..d15
+    }
+    t.ret_s32(0);
+}
+void hle_longjmp(GuestThread& t) {
+    uint32_t buf = t.get_reg(0);
+    int32_t val = static_cast<int32_t>(t.get_reg(1));
+    if (val == 0) val = 1;
+    for (int i = 0; i < 8; ++i) {
+        t.set_reg(4 + i, guest_read<uint32_t>(buf + i * 4));
+    }
+    t.set_sp(guest_read<uint32_t>(buf + 32));
+    uint32_t lr = guest_read<uint32_t>(buf + 36);
+    t.set_lr(lr);
+    for (int i = 0; i < 8; ++i) {
+        t.set_d_reg(8 + i, guest_read<uint64_t>(buf + 40 + i * 8));
+    }
+    t.ret_s32(val);
+    t.set_pc(lr);
+    t.mark_pc_overridden();
+}
+
+void hle_dlopen(GuestThread& t) {
+    const char* path = guest_str(t.get_reg(0));
+    if (!path) { t.ret_u32(0x1); return; }
+    LoadedElf* e = load_elf32_by_name(path, /*silent_if_missing=*/true);
+    if (e) {
+        t.ret_u32(e->base_addr);
+        return;
+    }
+    // Return pseudo-handle for HLE-emulated Android system libraries so dlsym() succeeds
+    const char* slash = std::strrchr(path, '/');
+    const char* base = slash ? (slash + 1) : path;
+    static const char* kSystemHleLibs[] = {
+        "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so",
+        "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so",
+        "libOpenSLES.so", "libandroid.so", "libstdc++.so", "libjnigraphics.so"
+    };
+    for (const char* lib : kSystemHleLibs) {
+        if (std::strcmp(base, lib) == 0) {
+            t.ret_u32(0x2);
+            return;
+        }
+    }
+    t.ret_u32(0);
+}
+void hle_dlsym(GuestThread& t) {
+    const char* name = guest_str(t.get_reg(1));
+    if (!name) { t.ret_u32(0); return; }
+    uint32_t va = find_guest_symbol(name);
+    if (!va) va = find_hle_data_symbol(name);
+    if (!va) va = find_hle_thunk(name);
+    t.ret_u32(va);
+}
+void hle_dlclose(GuestThread& t) { t.ret_s32(0); }
+void hle_dlerror(GuestThread& t) { t.ret_u32(0); }
+
+void hle_lrand48(GuestThread& t) { t.ret_s32(static_cast<int32_t>(lrand48())); }
+void hle_srand48(GuestThread& t) { srand48(static_cast<long>(static_cast<int32_t>(t.get_reg(0)))); }
+
+void hle_qsort(GuestThread& t) {
+    uint32_t base = t.get_reg(0);
+    uint32_t nmemb = t.get_reg(1);
+    uint32_t size = t.get_reg(2);
+    uint32_t cmp_va = t.get_reg(3);
+    if (!base || nmemb <= 1 || !size || !cmp_va) return;
+    // Iterative quicksort / insertion sort calling guest comparator
+    std::vector<uint8_t> tmp(size);
+    auto swap_elem = [&](uint32_t a, uint32_t b) {
+        if (a == b) return;
+        uint8_t* pa = g_guest_base + base + a * size;
+        uint8_t* pb = g_guest_base + base + b * size;
+        std::memcpy(tmp.data(), pa, size);
+        std::memcpy(pa, pb, size);
+        std::memcpy(pb, tmp.data(), size);
+    };
+    auto cmp_elem = [&](uint32_t a, uint32_t b) -> int32_t {
+        uint32_t regs[4] = {base + a * size, base + b * size, 0, 0};
+        return static_cast<int32_t>(t.CallGuest(cmp_va, regs));
+    };
+    std::vector<std::pair<int32_t, int32_t>> stack;
+    stack.push_back({0, static_cast<int32_t>(nmemb) - 1});
+    while (!stack.empty()) {
+        auto [lo, hi] = stack.back();
+        stack.pop_back();
+        if (hi - lo < 16) {
+            for (int32_t i = lo + 1; i <= hi; ++i) {
+                for (int32_t j = i; j > lo && cmp_elem(j - 1, j) > 0; --j) swap_elem(j - 1, j);
+            }
+            continue;
+        }
+        int32_t mid = lo + (hi - lo) / 2;
+        swap_elem(mid, hi);
+        int32_t p = lo;
+        for (int32_t i = lo; i < hi; ++i) {
+            if (cmp_elem(i, hi) < 0) { swap_elem(i, p); ++p; }
+        }
+        swap_elem(p, hi);
+        if (p - 1 > lo) stack.push_back({lo, p - 1});
+        if (p + 1 < hi) stack.push_back({p + 1, hi});
+    }
+}
+
+void hle_bsearch(GuestThread& t) {
+    uint32_t key = t.get_reg(0);
+    uint32_t base = t.get_reg(1);
+    uint32_t nmemb = t.get_reg(2);
+    uint32_t size = t.get_reg(3);
+    uint32_t cmp_va = guest_read<uint32_t>(t.get_sp());
+    int32_t lo = 0, hi = static_cast<int32_t>(nmemb) - 1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        uint32_t elem = base + static_cast<uint32_t>(mid) * size;
+        uint32_t regs[4] = {key, elem, 0, 0};
+        int32_t c = static_cast<int32_t>(t.CallGuest(cmp_va, regs));
+        if (c == 0) { t.ret_u32(elem); return; }
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    t.ret_u32(0);
+}
+
+void hle_syscall(GuestThread& t) {
+    uint32_t num = t.get_reg(0);
+    if (num == 224 /* __NR_gettid */) { t.ret_s32(gettid()); return; }
+    if (num == 20 /* __NR_getpid */) { t.ret_s32(getpid()); return; }
+    if (num == 263 /* __NR_clock_gettime */) {
+        struct timespec ts{};
+        int r = clock_gettime(static_cast<clockid_t>(t.get_reg(1)), &ts);
+        if (r == 0 && t.get_reg(2)) {
+            BionicTimespec32 g{static_cast<int32_t>(ts.tv_sec), static_cast<int32_t>(ts.tv_nsec)};
+            guest_write(t.get_reg(2), g);
+        }
+        t.ret_s32(r);
+        return;
+    }
+    if (num == 0xF0002 /* __ARM_NR_cacheflush */) { t.ret_s32(0); return; }
+    t.ret_s32(-1);
+}
+
+// ---------- Pthread ----------
+constexpr uint32_t MUTEX_TAG = 0x544D5554u;
+constexpr uint32_t COND_TAG  = 0x54434E44u;
+
+std::mutex g_pt_mutex;
+std::unordered_map<uint32_t, pthread_mutex_t*> g_mutex_map;
+std::unordered_map<uint32_t, pthread_cond_t*> g_cond_map;
+std::unordered_map<uint32_t, pthread_mutexattr_t*> g_mattr_map;
+std::unordered_map<uint32_t, pthread_attr_t*> g_attr_map;
+std::unordered_map<uint32_t, pthread_key_t> g_key_map;
+uint32_t g_next_key_id = 1;
+thread_local uint32_t tl_guest_tid = 0;
+
+static pthread_mutex_t* get_or_init_mutex(uint32_t va) {
+    if (!va) return nullptr;
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    uint32_t val = guest_read<uint32_t>(va);
+    auto it = g_mutex_map.find(va);
+    if (it != g_mutex_map.end()) {
+        if (val == MUTEX_TAG) return it->second;
+        if (val == 0 || val == 0x4000u || val == 0x8000u) {
+            pthread_mutex_destroy(it->second);
+            delete it->second;
+            g_mutex_map.erase(it);
+        } else {
+            return it->second;
+        }
+    }
+    auto* m = new pthread_mutex_t;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    if (val == 0x4000u) pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    else if (val == 0x8000u) pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
+    pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+    g_mutex_map[va] = m;
+    guest_write<uint32_t>(va, MUTEX_TAG);
+    return m;
+}
+
+static pthread_cond_t* get_or_init_cond(uint32_t va) {
+    if (!va) return nullptr;
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    uint32_t val = guest_read<uint32_t>(va);
+    auto it = g_cond_map.find(va);
+    if (it != g_cond_map.end()) {
+        if (val == COND_TAG) return it->second;
+        if (val == 0) {
+            pthread_cond_destroy(it->second);
+            delete it->second;
+            g_cond_map.erase(it);
+        } else {
+            return it->second;
+        }
+    }
+    auto* c = new pthread_cond_t;
+    pthread_cond_init(c, nullptr);
+    g_cond_map[va] = c;
+    guest_write<uint32_t>(va, COND_TAG);
+    return c;
+}
+
+void hle_pthread_mutexattr_init(GuestThread& t) {
+    auto* a = new pthread_mutexattr_t;
+    int r = pthread_mutexattr_init(a);
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); g_mattr_map[t.get_reg(0)] = a; }
+    t.ret_s32(r);
+}
+void hle_pthread_mutexattr_destroy(GuestThread& t) {
+    pthread_mutexattr_t* a = nullptr;
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); auto it = g_mattr_map.find(t.get_reg(0)); if (it != g_mattr_map.end()) { a = it->second; g_mattr_map.erase(it); } }
+    int r = a ? pthread_mutexattr_destroy(a) : 0;
+    delete a;
+    t.ret_s32(r);
+}
+void hle_pthread_mutexattr_settype(GuestThread& t) {
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    auto it = g_mattr_map.find(t.get_reg(0));
+    t.ret_s32(it != g_mattr_map.end() ? pthread_mutexattr_settype(it->second, static_cast<int>(t.get_reg(1))) : EINVAL);
+}
+void hle_pthread_mutex_init(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    pthread_mutexattr_t* a = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto old_it = g_mutex_map.find(va);
+        if (old_it != g_mutex_map.end()) {
+            pthread_mutex_destroy(old_it->second);
+            delete old_it->second;
+            g_mutex_map.erase(old_it);
+        }
+        if (t.get_reg(1)) { auto it = g_mattr_map.find(t.get_reg(1)); if (it != g_mattr_map.end()) a = it->second; }
+        auto* m = new pthread_mutex_t;
+        int r = pthread_mutex_init(m, a);
+        g_mutex_map[va] = m;
+        guest_write<uint32_t>(va, MUTEX_TAG);
+        t.ret_s32(r);
+    }
+}
+void hle_pthread_mutex_destroy(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    pthread_mutex_t* m = nullptr;
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); auto it = g_mutex_map.find(va); if (it != g_mutex_map.end()) { m = it->second; g_mutex_map.erase(it); } }
+    if (va) guest_write<uint32_t>(va, 0);
+    int r = m ? pthread_mutex_destroy(m) : 0;
+    delete m;
+    t.ret_s32(r);
+}
+void hle_pthread_mutex_lock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_lock(m) : EINVAL); }
+void hle_pthread_mutex_trylock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_trylock(m) : EINVAL); }
+void hle_pthread_mutex_unlock(GuestThread& t) { pthread_mutex_t* m = get_or_init_mutex(t.get_reg(0)); t.ret_s32(m ? pthread_mutex_unlock(m) : EINVAL); }
+
+void hle_pthread_cond_init(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    auto* c = new pthread_cond_t;
+    int r = pthread_cond_init(c, nullptr);
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto old_it = g_cond_map.find(va);
+        if (old_it != g_cond_map.end()) {
+            pthread_cond_destroy(old_it->second);
+            delete old_it->second;
+            g_cond_map.erase(old_it);
+        }
+        g_cond_map[va] = c;
+        guest_write<uint32_t>(va, COND_TAG);
+    }
+    t.ret_s32(r);
+}
+void hle_pthread_cond_destroy(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    pthread_cond_t* c = nullptr;
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); auto it = g_cond_map.find(va); if (it != g_cond_map.end()) { c = it->second; g_cond_map.erase(it); } }
+    if (va) guest_write<uint32_t>(va, 0);
+    int r = c ? pthread_cond_destroy(c) : 0;
+    delete c;
+    t.ret_s32(r);
+}
+void hle_pthread_cond_signal(GuestThread& t) { pthread_cond_t* c = get_or_init_cond(t.get_reg(0)); t.ret_s32(c ? pthread_cond_signal(c) : EINVAL); }
+void hle_pthread_cond_broadcast(GuestThread& t) { pthread_cond_t* c = get_or_init_cond(t.get_reg(0)); t.ret_s32(c ? pthread_cond_broadcast(c) : EINVAL); }
+void hle_pthread_cond_wait(GuestThread& t) {
+    pthread_cond_t* c = get_or_init_cond(t.get_reg(0));
+    pthread_mutex_t* m = get_or_init_mutex(t.get_reg(1));
+    t.ret_s32((c && m) ? pthread_cond_wait(c, m) : EINVAL);
+}
+void hle_pthread_cond_timedwait(GuestThread& t) {
+    pthread_cond_t* c = get_or_init_cond(t.get_reg(0));
+    pthread_mutex_t* m = get_or_init_mutex(t.get_reg(1));
+    BionicTimespec32 ts32 = guest_read<BionicTimespec32>(t.get_reg(2));
+    if (ts32.tv_nsec < 0 || ts32.tv_nsec >= 1000000000) {
+        t.ret_s32(EINVAL);
+        return;
+    }
+    struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
+    t.ret_s32((c && m) ? pthread_cond_timedwait(c, m, &ts) : EINVAL);
+}
+
+void hle_pthread_attr_init(GuestThread& t) {
+    auto* a = new pthread_attr_t;
+    int r = pthread_attr_init(a);
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); g_attr_map[t.get_reg(0)] = a; }
+    t.ret_s32(r);
+}
+void hle_pthread_attr_destroy(GuestThread& t) {
+    pthread_attr_t* a = nullptr;
+    { std::lock_guard<std::mutex> lock(g_pt_mutex); auto it = g_attr_map.find(t.get_reg(0)); if (it != g_attr_map.end()) { a = it->second; g_attr_map.erase(it); } }
+    int r = a ? pthread_attr_destroy(a) : 0;
+    delete a;
+    t.ret_s32(r);
+}
+void hle_pthread_attr_getdetachstate(GuestThread& t) {
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    auto it = g_attr_map.find(t.get_reg(0));
+    int ds = PTHREAD_CREATE_JOINABLE;
+    int r = (it != g_attr_map.end()) ? pthread_attr_getdetachstate(it->second, &ds) : EINVAL;
+    if (t.get_reg(1)) guest_write<int32_t>(t.get_reg(1), ds);
+    t.ret_s32(r);
+}
+void hle_pthread_attr_setdetachstate(GuestThread& t) {
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    auto it = g_attr_map.find(t.get_reg(0));
+    t.ret_s32((it != g_attr_map.end()) ? pthread_attr_setdetachstate(it->second, static_cast<int>(t.get_reg(1))) : EINVAL);
+}
+void hle_pthread_attr_setstacksize(GuestThread& t) { t.ret_s32(0); }
+
+struct GuestThreadStart {
+    uint32_t fn_va;
+    uint32_t arg_va;
+    uint32_t gid;
+};
+static void* guest_pthread_entry(void* p) {
+    std::unique_ptr<GuestThreadStart> st(static_cast<GuestThreadStart*>(p));
+    tl_guest_tid = st->gid;
+    GuestThread* gt = GuestThread::ensure_current();
+    uint32_t regs[4] = {st->arg_va, 0, 0, 0};
+    uint64_t ret = gt->CallGuest(st->fn_va, regs);
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint32_t>(ret)));
+}
+
+std::unordered_map<uint32_t, pthread_t> g_threads;
+uint32_t g_next_tid = 100;
+
+void hle_pthread_create(GuestThread& t) {
+    uint32_t tid_out_va = t.get_reg(0);
+    uint32_t attr_va = t.get_reg(1);
+    uint32_t fn_va = t.get_reg(2);
+    uint32_t arg_va = t.get_reg(3);
+    pthread_attr_t* a = nullptr;
+    uint32_t gid = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        if (attr_va) { auto it = g_attr_map.find(attr_va); if (it != g_attr_map.end()) a = it->second; }
+        gid = g_next_tid++;
+    }
+    auto* st = new GuestThreadStart{fn_va, arg_va, gid};
+    pthread_t pt{};
+    int r = pthread_create(&pt, a, guest_pthread_entry, st);
+    if (r != 0) { delete st; t.ret_s32(r); return; }
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        g_threads[gid] = pt;
+    }
+    if (tid_out_va) guest_write(tid_out_va, gid);
+    t.ret_s32(0);
+}
+void hle_pthread_join(GuestThread& t) {
+    pthread_t pt{};
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_threads.find(t.get_reg(0));
+        if (it == g_threads.end()) { t.ret_s32(ESRCH); return; }
+        pt = it->second;
+        g_threads.erase(it);
+    }
+    void* res = nullptr;
+    int r = pthread_join(pt, &res);
+    if (r == 0 && t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(res)));
+    t.ret_s32(r);
+}
+void hle_pthread_detach(GuestThread& t) {
+    pthread_t pt{};
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_threads.find(t.get_reg(0));
+        if (it == g_threads.end()) { t.ret_s32(ESRCH); return; }
+        pt = it->second;
+        g_threads.erase(it);
+    }
+    t.ret_s32(pthread_detach(pt));
+}
+void hle_pthread_exit(GuestThread& t) { t.Halt(); }
+void hle_pthread_self(GuestThread& t) {
+    if (tl_guest_tid == 0) {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        tl_guest_tid = g_next_tid++;
+        g_threads[tl_guest_tid] = pthread_self();
+    }
+    t.ret_u32(tl_guest_tid);
+}
+void hle_pthread_equal(GuestThread& t) { t.ret_s32(t.get_reg(0) == t.get_reg(1) ? 1 : 0); }
+void hle_pthread_once(GuestThread& t) {
+    uint32_t once_va = t.get_reg(0);
+    uint32_t init_fn = t.get_reg(1);
+    uint32_t* p = reinterpret_cast<uint32_t*>(g_guest_base + once_va);
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(p, &expected, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        uint32_t regs[4] = {};
+        t.CallGuest(init_fn, regs);
+        __atomic_store_n(p, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == 1) sched_yield();
+    }
+    t.ret_s32(0);
+}
+void hle_pthread_key_create(GuestThread& t) {
+    pthread_key_t hk{};
+    int r = pthread_key_create(&hk, nullptr);
+    if (r == 0) {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        uint32_t kid = g_next_key_id++;
+        g_key_map[kid] = hk;
+        guest_write(t.get_reg(0), kid);
+    }
+    t.ret_s32(r);
+}
+void hle_pthread_key_delete(GuestThread& t) {
+    pthread_key_t hk{};
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_key_map.find(t.get_reg(0));
+        if (it == g_key_map.end()) { t.ret_s32(EINVAL); return; }
+        hk = it->second;
+        g_key_map.erase(it);
+    }
+    t.ret_s32(pthread_key_delete(hk));
+}
+void hle_pthread_getspecific(GuestThread& t) {
+    pthread_key_t hk{};
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_key_map.find(t.get_reg(0));
+        if (it == g_key_map.end()) { t.ret_u32(0); return; }
+        hk = it->second;
+    }
+    t.ret_u32(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pthread_getspecific(hk))));
+}
+void hle_pthread_setspecific(GuestThread& t) {
+    pthread_key_t hk{};
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_key_map.find(t.get_reg(0));
+        if (it == g_key_map.end()) { t.ret_s32(EINVAL); return; }
+        hk = it->second;
+    }
+    t.ret_s32(pthread_setspecific(hk, reinterpret_cast<const void*>(static_cast<uintptr_t>(t.get_reg(1)))));
+}
+void hle_pthread_getschedparam(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_setschedparam(GuestThread& t) { t.ret_s32(0); }
+void hle_sched_get_priority_min(GuestThread& t) { t.ret_s32(sched_get_priority_min(static_cast<int>(t.get_reg(0)))); }
+void hle_sched_yield(GuestThread& t) { t.ret_s32(sched_yield()); }
+
+} // namespace
+
+void register_hle_libc() {
+    // Static data symbols
+    uint32_t guard_va = guest_alloc_hle_data(4, 4);
+    guest_write<uint32_t>(guard_va, 0xDEADBEEFu);
+    register_hle_data_symbol("__stack_chk_guard", guard_va);
+
+    uint32_t pagesz_va = guest_alloc_hle_data(4, 4);
+    guest_write<uint32_t>(pagesz_va, 4096u);
+    register_hle_data_symbol("__page_size", pagesz_va);
+
+    g_sF_va = guest_alloc_hle_data(BIONIC_FILE_SIZE * 3, 8);
+    for (int i = 0; i < 3; ++i) {
+        guest_write<int16_t>(g_sF_va + i * BIONIC_FILE_SIZE + 14, static_cast<int16_t>(i));
+    }
+    register_hle_data_symbol("__sF", g_sF_va);
+
+    // BSD _ctype_ / _tolower_tab_ / _toupper_tab_ in Bionic32 are POINTERS to the tables!
+    uint32_t ctype_va = guest_alloc_hle_data(257, 4);
+    uint8_t* ct = reinterpret_cast<uint8_t*>(guest_to_host(ctype_va));
+    for (int i = 0; i < 256; ++i) {
+        uint8_t f = 0;
+        if (i >= 'A' && i <= 'Z') f |= 0x01; // _U
+        if (i >= 'a' && i <= 'z') f |= 0x02; // _L
+        if (i >= '0' && i <= '9') f |= 0x04; // _N
+        if (i == ' ' || (i >= '\t' && i <= '\r')) f |= 0x08; // _S
+        if (std::ispunct(i)) f |= 0x10; // _P
+        if (std::iscntrl(i)) f |= 0x20; // _C
+        if ((i >= '0' && i <= '9') || (i >= 'a' && i <= 'f') || (i >= 'A' && i <= 'F')) f |= 0x40; // _X
+        if (i == ' ') f |= 0x80; // _B
+        ct[i + 1] = f;
+    }
+    uint32_t ctype_ptr_va = guest_alloc_hle_data(4, 4);
+    guest_write<uint32_t>(ctype_ptr_va, ctype_va);
+    register_hle_data_symbol("_ctype_", ctype_ptr_va);
+
+    uint32_t tolo_va = guest_alloc_hle_data(257 * 2, 4);
+    uint32_t toup_va = guest_alloc_hle_data(257 * 2, 4);
+    int16_t* tl = reinterpret_cast<int16_t*>(guest_to_host(tolo_va));
+    int16_t* tu = reinterpret_cast<int16_t*>(guest_to_host(toup_va));
+    tl[0] = -1; tu[0] = -1;
+    for (int i = 0; i < 256; ++i) {
+        tl[i + 1] = static_cast<int16_t>(std::tolower(i));
+        tu[i + 1] = static_cast<int16_t>(std::toupper(i));
+    }
+    uint32_t tolo_ptr_va = guest_alloc_hle_data(4, 4);
+    uint32_t toup_ptr_va = guest_alloc_hle_data(4, 4);
+    guest_write<uint32_t>(tolo_ptr_va, tolo_va);
+    guest_write<uint32_t>(toup_ptr_va, toup_va);
+    register_hle_data_symbol("_tolower_tab_", tolo_ptr_va);
+    register_hle_data_symbol("_toupper_tab_", toup_ptr_va);
+
+#define REG(name) register_hle_function(#name, hle_##name)
+    REG(malloc); REG(calloc); REG(realloc); REG(free); REG(strdup);
+    REG(mmap); REG(munmap); REG(mremap); REG(mlock); REG(munlock);
+    REG(memcpy); REG(memmove); REG(memset); REG(memchr); REG(memcmp);
+    REG(strlen); REG(strcpy); REG(strncpy); REG(strcat); REG(strlcat);
+    REG(strcmp); REG(strncmp); REG(strcasecmp); REG(strncasecmp);
+    REG(strchr); REG(strrchr); REG(strstr); REG(strpbrk); REG(strcoll); REG(strxfrm);
+    REG(strtok); REG(strtok_r); REG(strerror); REG(strerror_r);
+    REG(atoi); REG(atol); REG(strtol); REG(strtoul); REG(strtoll); REG(strtod);
+    REG(isalnum); REG(isalpha); REG(isgraph); REG(islower); REG(isprint);
+    REG(isspace); REG(isupper); REG(isxdigit); REG(tolower); REG(toupper);
+    REG(iswctype); REG(wctype); REG(towlower); REG(towupper);
+    REG(btowc); REG(wctob); REG(mbrtowc); REG(wcrtomb); REG(mbstowcs);
+    REG(wcscmp); REG(wcscoll); REG(wcscpy); REG(wcslen); REG(wcsxfrm); REG(wcsftime);
+    REG(wmemchr); REG(wmemcmp); REG(wmemcpy); REG(wmemmove); REG(wmemset);
+
+    REG(vsnprintf); REG(snprintf); REG(vsprintf); REG(sprintf);
+    REG(vfprintf); REG(fprintf); REG(printf); REG(swprintf); REG(sscanf);
+    register_hle_function("__android_log_print", hle_android_log_print);
+    register_hle_function("__android_log_vprint", hle_android_log_vprint);
+
+    REG(fopen); REG(fdopen); REG(popen); REG(pclose); REG(fclose);
+    REG(fread); REG(fwrite); REG(fseek); REG(fseeko); REG(ftell); REG(ftello);
+    REG(fflush); REG(feof); REG(ferror); REG(fileno); REG(clearerr); REG(fgets); REG(fputc); REG(fputs);
+    REG(getc); REG(putc); REG(putchar); REG(puts); REG(ungetc);
+    REG(getwc); REG(putwc); REG(ungetwc); REG(setvbuf); REG(perror);
+    register_hle_function("__swbuf", hle_swbuf);
+
+    REG(open); REG(close); REG(read); REG(write); REG(writev); REG(pread);
+    REG(lseek); REG(fcntl); REG(ioctl); REG(fsync); REG(ftruncate);
+    REG(access); REG(chmod); REG(fchmod); REG(fchown); REG(unlink); REG(remove);
+    REG(rename); REG(mkdir); REG(rmdir); REG(chdir); REG(getcwd); REG(umask); REG(utimes);
+    REG(pipe); REG(poll); REG(select); REG(epoll_create); REG(epoll_ctl); REG(epoll_wait);
+    REG(stat); REG(fstat); REG(statfs); REG(opendir); REG(readdir); REG(closedir); REG(mkstemp);
+
+    REG(time); REG(gettimeofday); REG(clock); REG(clock_gettime); REG(difftime);
+    REG(mktime); REG(gmtime); REG(gmtime_r); REG(localtime); REG(localtime_r);
+    REG(asctime); REG(strftime); REG(strptime); REG(tzset); REG(times);
+    REG(nanosleep); REG(usleep); REG(sleep);
+
+    REG(getenv); REG(setenv); REG(unsetenv); REG(setlocale);
+    REG(getpid); REG(gettid); REG(getuid); REG(geteuid); REG(getgid); REG(getegid);
+    REG(getpwuid); REG(sysconf); REG(syslog); REG(syscall);
+
+    REG(socket); REG(bind); REG(listen); REG(accept); REG(connect); REG(shutdown);
+    REG(send); REG(sendto); REG(sendmsg); REG(sendfile);
+    REG(recv); REG(recvfrom); REG(recvmsg);
+    REG(getsockopt); REG(setsockopt); REG(getsockname); REG(getpeername);
+    REG(getaddrinfo); REG(freeaddrinfo); REG(gethostbyname); REG(gethostname);
+    REG(inet_addr); REG(inet_ntoa);
+
+    REG(acos); REG(acosf); REG(asin); REG(asinf); REG(atan); REG(atan2); REG(atan2f);
+    REG(ceil); REG(ceilf); REG(cos); REG(cosf); REG(exp); REG(expf);
+    REG(floor); REG(floorf); REG(fmod); REG(fmodf); REG(ldexp);
+    REG(log); REG(log10); REG(logf); REG(modff); REG(pow); REG(powf);
+    REG(sin); REG(sinf); REG(sinh); REG(sqrt); REG(sqrtf); REG(tan);
+
+    REG(abort); REG(exit); REG(raise); REG(bsd_signal); REG(sigaction);
+    REG(setjmp); REG(longjmp);
+    register_hle_function("__assert2", hle_assert2);
+    register_hle_function("__errno", hle_errno);
+    register_hle_function("__stack_chk_fail", hle_stack_chk_fail);
+    register_hle_function("__cxa_atexit", hle_cxa_atexit);
+    register_hle_function("__cxa_finalize", hle_cxa_finalize);
+    register_hle_function("__gnu_Unwind_Find_exidx", hle_gnu_Unwind_Find_exidx);
+
+    REG(dlopen); REG(dlsym); REG(dlclose); REG(dlerror);
+    REG(lrand48); REG(srand48); REG(qsort); REG(bsearch);
+
+    REG(pthread_mutexattr_init); REG(pthread_mutexattr_destroy); REG(pthread_mutexattr_settype);
+    REG(pthread_mutex_init); REG(pthread_mutex_destroy); REG(pthread_mutex_lock);
+    REG(pthread_mutex_trylock); REG(pthread_mutex_unlock);
+    REG(pthread_cond_init); REG(pthread_cond_destroy); REG(pthread_cond_signal);
+    REG(pthread_cond_broadcast); REG(pthread_cond_wait); REG(pthread_cond_timedwait);
+    REG(pthread_attr_init); REG(pthread_attr_destroy); REG(pthread_attr_getdetachstate);
+    REG(pthread_attr_setdetachstate); REG(pthread_attr_setstacksize);
+    REG(pthread_create); REG(pthread_join); REG(pthread_detach); REG(pthread_exit);
+    REG(pthread_self); REG(pthread_equal); REG(pthread_once);
+    REG(pthread_key_create); REG(pthread_key_delete); REG(pthread_getspecific); REG(pthread_setspecific);
+    REG(pthread_getschedparam); REG(pthread_setschedparam);
+    REG(sched_get_priority_min); REG(sched_yield);
+#undef REG
+}
+
+} // namespace tinydroid32

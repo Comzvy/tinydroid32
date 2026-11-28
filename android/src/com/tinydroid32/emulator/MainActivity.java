@@ -15,6 +15,7 @@ import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -29,6 +30,7 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -40,7 +42,10 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private ProgressBar progressBar;
     private TextView logView;
-    private boolean busy = false;
+    private Button btnGrantStorage;
+    private volatile boolean busy = false;
+    private boolean lastStorageGranted = false;
+    private final AtomicInteger scanGeneration = new AtomicInteger(0);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -49,8 +54,19 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0D1117"));
-        int pad = dp(16);
+        final int pad = dp(16);
         root.setPadding(pad, dp(40), pad, pad);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int bottom = insets.getSystemWindowInsetBottom();
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(WindowInsets.Type.systemBars());
+                top = sys.top;
+                bottom = sys.bottom;
+            }
+            v.setPadding(pad, top + pad, pad, bottom + pad);
+            return insets;
+        });
 
         // Header
         TextView title = new TextView(this);
@@ -69,7 +85,7 @@ public class MainActivity extends Activity {
         // Top action buttons
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(0, dp(12), 0, dp(12));
+        actions.setPadding(0, dp(12), 0, dp(8));
 
         Button btnScan = makeButton("Scan APKs", "#238636");
         btnScan.setOnClickListener(v -> scanApks());
@@ -88,6 +104,13 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, dp(42), 1f);
         actions.addView(btnTest, lp2);
         root.addView(actions);
+
+        btnGrantStorage = makeButton("Grant All Files Access (for Auto-Scan)", "#9E6A03");
+        btnGrantStorage.setOnClickListener(v -> requestAllFilesAccess());
+        LinearLayout.LayoutParams lpGrant = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        lpGrant.bottomMargin = dp(8);
+        root.addView(btnGrantStorage, lpGrant);
 
         // Progress & Status
         statusView = new TextView(this);
@@ -118,6 +141,7 @@ public class MainActivity extends Activity {
         inner.addView(apkListLayout);
 
         logView = new TextView(this);
+        logView.setText("Running native core self-test...");
         logView.setTextColor(Color.parseColor("#7EE787"));
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         logView.setTypeface(Typeface.MONOSPACE);
@@ -131,28 +155,59 @@ public class MainActivity extends Activity {
         llp.topMargin = dp(12);
         inner.addView(logView, llp);
 
-        ensureStoragePermission();
+        setContentView(root);
+
+        lastStorageGranted = hasAllFilesAccess();
+        updateStorageBanner();
         runSelfTest();
         scanApks();
     }
 
-    private void ensureStoragePermission() {
+    @Override
+    protected void onResume() {
+        super.onResume();
+        boolean granted = hasAllFilesAccess();
+        updateStorageBanner();
+        if (granted && !lastStorageGranted) {
+            scanApks();
+        }
+        lastStorageGranted = granted;
+    }
+
+    private boolean hasAllFilesAccess() {
+        return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+    }
+
+    private void updateStorageBanner() {
+        if (btnGrantStorage != null) {
+            btnGrantStorage.setVisibility(hasAllFilesAccess() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void requestAllFilesAccess() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             try {
                 Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName()));
                 startActivity(i);
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                statusView.setText("Open Settings > Apps > TinyDroid32 > Files access.");
+            }
         }
     }
 
     private void runSelfTest() {
-        try {
-            String res = TinyDroidNative.runSelfTest();
-            logView.setText("=== Native Core Self-Test ===\n" + res);
-        } catch (Throwable t) {
-            logView.setText("Self-test error: " + t);
-        }
+        logView.setText("Running native core self-test...");
+        new Thread(() -> {
+            String msg;
+            try {
+                msg = "=== Native Core Self-Test ===\n" + TinyDroidNative.runSelfTest();
+            } catch (Throwable t) {
+                msg = "Self-test error: " + t;
+            }
+            final String out = msg;
+            runOnUiThread(() -> logView.setText(out));
+        }).start();
     }
 
     private void pickApk() {
@@ -235,36 +290,58 @@ public class MainActivity extends Activity {
         return fallback;
     }
 
+    private static final class ApkEntry {
+        final File file;
+        final ApkInfo info;
+
+        ApkEntry(File file, ApkInfo info) {
+            this.file = file;
+            this.info = info;
+        }
+    }
+
     private void scanApks() {
+        final int gen = scanGeneration.incrementAndGet();
         apkListLayout.removeAllViews();
-        List<File> found = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
+        statusView.setText("Scanning Downloads & Documents...");
 
-        File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        File documents = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
-        collectApksRecursive(downloads, 0, 3, found, seen);
-        collectApksRecursive(documents, 0, 2, found, seen);
+        new Thread(() -> {
+            List<File> found = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
 
-        found.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            File documents = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
+            collectApksRecursive(downloads, 0, 3, found, seen);
+            collectApksRecursive(documents, 0, 2, found, seen);
 
-        int added = 0;
-        for (File apk : found) {
-            ApkInfo info = inspectApk(apk);
-            if (info.armeabiV7aLibs > 0 || info.armeabiLibs > 0) {
-                apkListLayout.addView(makeApkCard(apk, info));
-                added++;
+            found.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+            List<ApkEntry> entries = new ArrayList<>();
+            for (File apk : found) {
+                if (scanGeneration.get() != gen) return;
+                ApkInfo info = inspectApk(apk);
+                if (info.armeabiV7aLibs > 0 || info.armeabiLibs > 0) {
+                    entries.add(new ApkEntry(apk, info));
+                }
             }
-        }
 
-        if (added == 0) {
-            TextView tv = new TextView(this);
-            tv.setText("No 32-bit APKs found in Downloads/Documents.\nTap 'Pick APK' to select any APK, or grant All Files Access.");
-            tv.setTextColor(Color.parseColor("#8B949E"));
-            apkListLayout.addView(tv);
-            statusView.setText("Scan complete: 0 32-bit APKs found.");
-        } else {
-            statusView.setText("Found " + added + " 32-bit APK(s).");
-        }
+            runOnUiThread(() -> {
+                if (scanGeneration.get() != gen) return;
+                apkListLayout.removeAllViews();
+                for (ApkEntry e : entries) {
+                    apkListLayout.addView(makeApkCard(e.file, e.info));
+                }
+                if (entries.isEmpty()) {
+                    TextView tv = new TextView(this);
+                    tv.setText("No 32-bit APKs found in Downloads/Documents.\nTap 'Pick APK' to select any APK, or grant All Files Access.");
+                    tv.setTextColor(Color.parseColor("#8B949E"));
+                    apkListLayout.addView(tv);
+                    statusView.setText("Scan complete: 0 32-bit APKs found.");
+                } else {
+                    statusView.setText("Found " + entries.size() + " 32-bit APK(s).");
+                }
+            });
+        }).start();
     }
 
     private void collectApksRecursive(File dir, int depth, int maxDepth, List<File> out, Set<String> seen) {
@@ -352,7 +429,12 @@ public class MainActivity extends Activity {
         progressBar.setProgress(0);
 
         String base = srcApk.getName().replaceFirst("\\.apk$", "");
-        File outApk = new File(srcApk.getParentFile(), base + "-TinyDroid32.apk");
+        File targetDir = srcApk.getParentFile();
+        if (targetDir == null || !targetDir.canWrite()) {
+            targetDir = getExternalFilesDir("bridged");
+            if (targetDir != null) targetDir.mkdirs();
+        }
+        File outApk = new File(targetDir, base + "-TinyDroid32.apk");
 
         new Thread(() -> {
             try {
@@ -378,6 +460,15 @@ public class MainActivity extends Activity {
     }
 
     private void installApk(File apk) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            statusView.setText("Allow 'Install unknown apps' for TinyDroid32, then tap again. Saved: " + apk.getName());
+            try {
+                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(perm);
+                return;
+            } catch (Exception ignored) {}
+        }
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(ApkFileProvider.uriForFile(apk), "application/vnd.android.package-archive");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);

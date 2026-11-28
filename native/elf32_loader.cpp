@@ -12,6 +12,7 @@
 #include <mutex>
 #include <sstream>
 #include <sys/mman.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <zlib.h>
 
@@ -83,17 +84,30 @@ std::string crash_lookup_impl(uint32_t addr) {
     return "";
 }
 
+std::unordered_map<uint32_t, std::string> g_unresolved_names;
+
 void unresolved_stub_handler(GuestThread& t) {
     uint32_t pc = t.get_pc();
     uint32_t lr = t.get_lr();
-    LOGE("UNRESOLVED HLE SYMBOL CALLED! PC=0x%08x LR=0x%08x (%s)",
-         pc, lr, describe_guest_address(lr).c_str());
+    std::string sym_name;
+    {
+        std::lock_guard<std::mutex> lock(g_elf_mutex);
+        auto it = g_unresolved_names.find(pc);
+        if (it != g_unresolved_names.end()) sym_name = it->second;
+    }
+    LOGE("UNRESOLVED HLE SYMBOL CALLED: '%s' PC=0x%08x LR=0x%08x (%s)",
+         sym_name.empty() ? "?" : sym_name.c_str(), pc, lr, describe_guest_address(lr).c_str());
     t.ret_u32(0);
 }
 
 uint32_t get_unresolved_stub(const char* name) {
     std::string key = std::string("__unresolved__:") + name;
-    return register_hle_function(key.c_str(), unresolved_stub_handler);
+    uint32_t va = register_hle_function(key.c_str(), unresolved_stub_handler);
+    {
+        std::lock_guard<std::mutex> lock(g_elf_mutex);
+        g_unresolved_names[va] = name ? name : "";
+    }
+    return va;
 }
 
 } // namespace
@@ -201,8 +215,24 @@ LoadedElf* load_elf32_from_memory(const std::string& name, const uint8_t* data, 
     for (int i = 0; i < ehdr->e_phnum; ++i) {
         const auto& ph = phdrs[i];
         if (ph.p_type == PT_LOAD) {
-            if (ph.p_filesz > 0 && ph.p_offset + ph.p_filesz <= size) {
-                std::memcpy(g_guest_base + load_bias + ph.p_vaddr, data + ph.p_offset, ph.p_filesz);
+            if (ph.p_filesz > 0) {
+                if ((ph.p_vaddr & 4095u) == (ph.p_offset & 4095u)) {
+                    uint32_t page_vaddr  = ph.p_vaddr & ~4095u;
+                    uint32_t page_offset = ph.p_offset & ~4095u;
+                    uint32_t map_end     = (ph.p_offset + ph.p_filesz + 4095u) & ~4095u;
+                    if (map_end > size) map_end = static_cast<uint32_t>(size);
+                    if (map_end > page_offset) {
+                        uint32_t copy_len = map_end - page_offset;
+                        if (page_vaddr + copy_len > max_vaddr) {
+                            copy_len = max_vaddr - page_vaddr;
+                        }
+                        std::memcpy(g_guest_base + load_bias + page_vaddr,
+                                    data + page_offset, copy_len);
+                    }
+                } else if (ph.p_offset + ph.p_filesz <= size) {
+                    std::memcpy(g_guest_base + load_bias + ph.p_vaddr,
+                                data + ph.p_offset, ph.p_filesz);
+                }
             }
             if (ph.p_memsz > ph.p_filesz) {
                 std::memset(g_guest_base + load_bias + ph.p_vaddr + ph.p_filesz, 0,

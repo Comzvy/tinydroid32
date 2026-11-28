@@ -23,8 +23,10 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/ptrace.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
@@ -400,17 +402,54 @@ void hle_mremap(GuestThread& t) {
 void hle_mlock(GuestThread& t) { int r = mlock(guest_to_host_const(t.get_reg(0)), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
 void hle_munlock(GuestThread& t) { int r = munlock(guest_to_host_const(t.get_reg(0)), t.get_reg(1)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
 
+void hle_memalign(GuestThread& t) { t.ret_u32(guest_memalign(t.get_reg(0), t.get_reg(1))); }
+void hle_posix_memalign(GuestThread& t) {
+    uint32_t out_va = t.get_reg(0);
+    uint32_t align = t.get_reg(1);
+    uint32_t size = t.get_reg(2);
+    if (align < 4 || (align & (align - 1)) != 0) { t.ret_s32(EINVAL); return; }
+    uint32_t p = guest_memalign(align, size ? size : 1);
+    if (!p) { t.ret_s32(ENOMEM); return; }
+    if (out_va) guest_write<uint32_t>(out_va, p);
+    t.ret_s32(0);
+}
+void hle_mallinfo(GuestThread& t) {
+    // ARM32 AAPCS struct return > 4 bytes: r0 = sret pointer (40 bytes)
+    uint32_t sret_va = t.get_reg(0);
+    if (sret_va) std::memset(guest_to_host(sret_va), 0, 40);
+    t.ret_u32(sret_va);
+}
+void hle_cxx_new(GuestThread& t) { t.ret_u32(guest_malloc(t.get_reg(0) ? t.get_reg(0) : 1)); }
+void hle_cxx_delete(GuestThread& t) { guest_free(t.get_reg(0)); }
+void hle_cxa_pure_virtual(GuestThread& t) {
+    LOGE("Guest called __cxa_pure_virtual! LR=0x%08x", t.get_lr());
+}
+
 void hle_memcpy(GuestThread& t) { std::memcpy(guest_to_host(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
 void hle_memmove(GuestThread& t) { std::memmove(guest_to_host(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
 void hle_memset(GuestThread& t) { std::memset(guest_to_host(t.get_reg(0)), static_cast<int>(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
+// Note: ARM EABI __aeabi_memset takes (dst, n, c) — reversed from standard memset(dst, c, n)!
+void hle_aeabi_memset(GuestThread& t) { std::memset(guest_to_host(t.get_reg(0)), static_cast<int>(t.get_reg(2)) & 0xFF, t.get_reg(1)); }
+void hle_aeabi_memclr(GuestThread& t) { std::memset(guest_to_host(t.get_reg(0)), 0, t.get_reg(1)); }
 void hle_memchr(GuestThread& t) { t.ret_u32(host_to_guest(std::memchr(guest_to_host_const(t.get_reg(0)), static_cast<int>(t.get_reg(1)), t.get_reg(2)))); }
+void hle_memmem(GuestThread& t) {
+    const void* hay = guest_to_host_const(t.get_reg(0));
+    uint32_t hlen = t.get_reg(1);
+    const void* needle = guest_to_host_const(t.get_reg(2));
+    uint32_t nlen = t.get_reg(3);
+    if (!hay || !needle) { t.ret_u32(0); return; }
+    t.ret_u32(host_to_guest(memmem(hay, hlen, needle, nlen)));
+}
 void hle_memcmp(GuestThread& t) { t.ret_s32(std::memcmp(guest_to_host_const(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2))); }
 
 void hle_strlen(GuestThread& t) { const char* s = guest_str(t.get_reg(0)); t.ret_u32(s ? static_cast<uint32_t>(std::strlen(s)) : 0); }
 void hle_strcpy(GuestThread& t) { std::strcpy(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1))); t.ret_u32(t.get_reg(0)); }
 void hle_strncpy(GuestThread& t) { std::strncpy(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
 void hle_strcat(GuestThread& t) { std::strcat(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1))); t.ret_u32(t.get_reg(0)); }
+void hle_strncat(GuestThread& t) { std::strncat(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)); t.ret_u32(t.get_reg(0)); }
 void hle_strlcat(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(strlcat(guest_str_mut(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2)))); }
+void hle_strspn(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::strspn(guest_str(t.get_reg(0)), guest_str(t.get_reg(1))))); }
+void hle_strcspn(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(std::strcspn(guest_str(t.get_reg(0)), guest_str(t.get_reg(1))))); }
 void hle_strcmp(GuestThread& t) { t.ret_s32(std::strcmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)))); }
 void hle_strncmp(GuestThread& t) { t.ret_s32(std::strncmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)), t.get_reg(2))); }
 void hle_strcasecmp(GuestThread& t) { t.ret_s32(strcasecmp(guest_str(t.get_reg(0)), guest_str(t.get_reg(1)))); }
@@ -461,6 +500,19 @@ void hle_strtoll(GuestThread& t) {
     long long v = std::strtoll(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2)));
     if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
     t.ret_u64(static_cast<uint64_t>(v));
+}
+void hle_strtoull(GuestThread& t) {
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(guest_str(t.get_reg(0)), t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2)));
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_u64(static_cast<uint64_t>(v));
+}
+void hle_wcstol(GuestThread& t) {
+    wchar_t* end = nullptr;
+    const wchar_t* s = static_cast<const wchar_t*>(guest_to_host_const(t.get_reg(0)));
+    long v = s ? std::wcstol(s, t.get_reg(1) ? &end : nullptr, static_cast<int>(t.get_reg(2))) : 0;
+    if (t.get_reg(1)) guest_write<uint32_t>(t.get_reg(1), host_to_guest(end));
+    t.ret_s32(static_cast<int32_t>(v));
 }
 void hle_strtod(GuestThread& t) {
     char* end = nullptr;
@@ -561,6 +613,11 @@ void hle_printf(GuestThread& t) {
     if (n > 0) LOGI("[guest] %s", buf);
     t.ret_s32(n);
 }
+void hle_android_log_write(GuestThread& t) {
+    t.ret_s32(__android_log_write(static_cast<int>(t.get_reg(0)),
+                                  guest_str(t.get_reg(1)),
+                                  guest_str(t.get_reg(2))));
+}
 void hle_android_log_print(GuestThread& t) {
     char buf[1024];
     int n = guest_vsnprintf_core(buf, sizeof(buf), guest_str(t.get_reg(2)), AapcsVaReader(t, 3));
@@ -591,25 +648,126 @@ void hle_swprintf(GuestThread& t) {
     t.ret_s32(n);
 }
 
+static std::string sanitize_scanf_fmt32(const char* fmt, std::vector<void*>& ptrs, AapcsVaReader& va) {
+    std::string out;
+    if (!fmt) return out;
+    for (const char* p = fmt; *p; ++p) {
+        if (*p != '%') {
+            out.push_back(*p);
+            continue;
+        }
+        out.push_back('%');
+        ++p;
+        if (!*p) break;
+        if (*p == '%') {
+            out.push_back('%');
+            continue;
+        }
+        bool suppress = false;
+        if (*p == '*') {
+            suppress = true;
+            out.push_back(*p++);
+        }
+        while (*p >= '0' && *p <= '9') out.push_back(*p++);
+        if (*p == 'l' && *(p + 1) != 'l') {
+            char next = *(p + 1);
+            if (next == 'd' || next == 'i' || next == 'u' || next == 'x' || next == 'X' || next == 'o') {
+                // 32-bit Bionic long == 32-bit int; strip single 'l' so LP64 host doesn't overwrite 8 bytes
+                ++p;
+            } else {
+                out.push_back(*p++);
+            }
+        } else {
+            while (*p == 'h' || *p == 'l' || *p == 'z' || *p == 'j' || *p == 't') out.push_back(*p++);
+        }
+        if (*p == '[') {
+            out.push_back(*p++);
+            if (*p == '^') out.push_back(*p++);
+            if (*p == ']') out.push_back(*p++);
+            while (*p && *p != ']') out.push_back(*p++);
+        }
+        if (*p) out.push_back(*p);
+        if (!suppress && *p != '\0' && *p != 'n') {
+            ptrs.push_back(guest_to_host(va.next_u32()));
+        } else if (!suppress && *p == 'n') {
+            ptrs.push_back(guest_to_host(va.next_u32()));
+        }
+    }
+    return out;
+}
+
 void hle_sscanf(GuestThread& t) {
     const char* src = guest_str(t.get_reg(0));
     const char* fmt = guest_str(t.get_reg(1));
     if (!src || !fmt) { t.ret_s32(-1); return; }
     AapcsVaReader va(t, 2);
     std::vector<void*> ptrs;
-    // Count % specifiers (not %%)
-    for (const char* p = fmt; *p; ++p) {
-        if (*p == '%') {
-            ++p;
-            if (*p == '%') continue;
-            if (*p == '*') continue;
-            ptrs.push_back(guest_to_host(va.next_u32()));
-        }
-    }
-    // Support up to 8 output pointers
+    std::string sfmt = sanitize_scanf_fmt32(fmt, ptrs, va);
     auto g = [&](size_t idx) -> void* { return idx < ptrs.size() ? ptrs[idx] : nullptr; };
-    int r = std::sscanf(src, fmt, g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+    int r = std::sscanf(src, sfmt.c_str(), g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11));
     t.ret_s32(r);
+}
+
+void hle_fscanf(GuestThread& t) {
+    uint32_t fva = t.get_reg(0);
+    FILE* f = guest_to_file(fva);
+    const char* fmt = guest_str(t.get_reg(1));
+    if (!f || !fmt) {
+        if (!f) set_guest_errno(t, EBADF);
+        t.ret_s32(-1);
+        return;
+    }
+    AapcsVaReader va(t, 2);
+    std::vector<void*> ptrs;
+    std::string sfmt = sanitize_scanf_fmt32(fmt, ptrs, va);
+    auto g = [&](size_t idx) -> void* { return idx < ptrs.size() ? ptrs[idx] : nullptr; };
+    int r = std::fscanf(f, sfmt.c_str(), g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11));
+    if (r < 0 && std::ferror(f)) set_guest_errno(t, errno);
+    sync_guest_file(fva, f);
+    t.ret_s32(r);
+}
+
+void hle_rewind(GuestThread& t) {
+    uint32_t fva = t.get_reg(0);
+    FILE* f = guest_to_file(fva);
+    if (f) { std::rewind(f); sync_guest_file(fva, f); }
+}
+
+void hle_freopen(GuestThread& t) {
+    uint32_t fva = t.get_reg(2);
+    FILE* old_f = guest_to_file(fva);
+    const char* path = guest_str(t.get_reg(0));
+    const char* mode = guest_str(t.get_reg(1));
+    FILE* nf = (old_f && path && mode) ? std::freopen(path, mode, old_f) : nullptr;
+    if (!nf) {
+        set_guest_errno(t, errno);
+        t.ret_u32(0);
+        return;
+    }
+    sync_guest_file(fva, nf);
+    t.ret_u32(fva);
+}
+
+void hle_tmpfile(GuestThread& t) {
+    FILE* f = std::tmpfile();
+    if (!f) set_guest_errno(t, errno);
+    t.ret_u32(alloc_guest_file(f));
+}
+
+void hle_tmpnam(GuestThread& t) {
+    static thread_local uint32_t tl_tmp_va = 0;
+    char buf[L_tmpnam];
+    char* res = std::tmpnam(buf);
+    if (!res) { t.ret_u32(0); return; }
+    uint32_t dst_va = t.get_reg(0);
+    if (dst_va) {
+        std::strcpy(guest_str_mut(dst_va), res);
+        t.ret_u32(dst_va);
+    } else {
+        if (!tl_tmp_va) tl_tmp_va = guest_malloc(L_tmpnam);
+        std::strcpy(guest_str_mut(tl_tmp_va), res);
+        t.ret_u32(tl_tmp_va);
+    }
 }
 
 // Stdio file ops
@@ -1284,19 +1442,140 @@ static inline double u2d(uint32_t lo, uint32_t hi) { uint64_t u = lo | (uint64_t
 #define MATH_D1(fn) void hle_##fn(GuestThread& t) { t.ret_f64(std::fn(u2d(t.get_reg(0), t.get_reg(1)))); }
 #define MATH_D2(fn) void hle_##fn(GuestThread& t) { t.ret_f64(std::fn(u2d(t.get_reg(0), t.get_reg(1)), u2d(t.get_reg(2), t.get_reg(3)))); }
 
-MATH_D1(acos) MATH_F1(acosf) MATH_D1(asin) MATH_F1(asinf) MATH_D1(atan)
+MATH_D1(acos) MATH_F1(acosf) MATH_D1(asin) MATH_F1(asinf) MATH_D1(atan) MATH_F1(atanf)
 MATH_D2(atan2) MATH_F2(atan2f) MATH_D1(ceil) MATH_F1(ceilf)
-MATH_D1(cos) MATH_F1(cosf) MATH_D1(exp) MATH_F1(expf)
+MATH_D1(cos) MATH_F1(cosf) MATH_D1(cosh) MATH_F1(coshf) MATH_D1(exp) MATH_F1(expf)
+MATH_D1(exp2) MATH_F1(exp2f) MATH_F1(fabsf)
 MATH_D1(floor) MATH_F1(floorf) MATH_D2(fmod) MATH_F2(fmodf)
-MATH_D1(log) MATH_D1(log10) MATH_F1(logf)
-MATH_D2(pow) MATH_F2(powf) MATH_D1(sin) MATH_F1(sinf) MATH_D1(sinh)
-MATH_D1(sqrt) MATH_F1(sqrtf) MATH_D1(tan)
+MATH_D1(log) MATH_D1(log2) MATH_F1(log2f) MATH_D1(log10) MATH_F1(log10f) MATH_F1(logf)
+MATH_D2(pow) MATH_F2(powf) MATH_D1(rint) MATH_F1(rintf) MATH_D1(round) MATH_F1(roundf)
+MATH_D1(sin) MATH_F1(sinf) MATH_D1(sinh) MATH_F1(sinhf)
+MATH_D1(sqrt) MATH_F1(sqrtf) MATH_D1(tan) MATH_F1(tanf) MATH_D1(tanh) MATH_F1(tanhf)
+MATH_D1(trunc) MATH_F1(truncf) MATH_D2(hypot) MATH_F2(hypotf) MATH_D1(cbrt) MATH_F1(cbrtf)
 void hle_ldexp(GuestThread& t) { t.ret_f64(std::ldexp(u2d(t.get_reg(0), t.get_reg(1)), static_cast<int>(t.get_reg(2)))); }
+void hle_ldexpf(GuestThread& t) { t.ret_f32(std::ldexp(u2f(t.get_reg(0)), static_cast<int>(t.get_reg(1)))); }
+void hle_frexp(GuestThread& t) {
+    int exp = 0;
+    double r = std::frexp(u2d(t.get_reg(0), t.get_reg(1)), &exp);
+    if (t.get_reg(2)) guest_write<int32_t>(t.get_reg(2), exp);
+    t.ret_f64(r);
+}
+void hle_frexpf(GuestThread& t) {
+    int exp = 0;
+    float r = std::frexp(u2f(t.get_reg(0)), &exp);
+    if (t.get_reg(1)) guest_write<int32_t>(t.get_reg(1), exp);
+    t.ret_f32(r);
+}
+void hle_modf(GuestThread& t) {
+    double ip = 0;
+    double r = std::modf(u2d(t.get_reg(0), t.get_reg(1)), &ip);
+    if (t.get_reg(2)) guest_write(t.get_reg(2), ip);
+    t.ret_f64(r);
+}
 void hle_modff(GuestThread& t) {
     float ip = 0;
     float r = std::modff(u2f(t.get_reg(0)), &ip);
     if (t.get_reg(1)) guest_write(t.get_reg(1), ip);
     t.ret_f32(r);
+}
+void hle_isnan(GuestThread& t) { t.ret_s32(std::isnan(u2d(t.get_reg(0), t.get_reg(1))) ? 1 : 0); }
+void hle_isnanf(GuestThread& t) { t.ret_s32(std::isnan(u2f(t.get_reg(0))) ? 1 : 0); }
+void hle_isinf(GuestThread& t) { t.ret_s32(std::isinf(u2d(t.get_reg(0), t.get_reg(1))) ? 1 : 0); }
+void hle_isinff(GuestThread& t) { t.ret_s32(std::isinf(u2f(t.get_reg(0))) ? 1 : 0); }
+void hle_isfinite(GuestThread& t) { t.ret_s32(std::isfinite(u2d(t.get_reg(0), t.get_reg(1))) ? 1 : 0); }
+void hle_isfinitef(GuestThread& t) { t.ret_s32(std::isfinite(u2f(t.get_reg(0))) ? 1 : 0); }
+
+// ---------- ARM32 EABI Arithmetic & Softfp Helpers ----------
+void hle_aeabi_idiv(GuestThread& t) {
+    int32_t a = static_cast<int32_t>(t.get_reg(0)), b = static_cast<int32_t>(t.get_reg(1));
+    t.ret_s32(b ? (a / b) : 0);
+}
+void hle_aeabi_uidiv(GuestThread& t) {
+    uint32_t a = t.get_reg(0), b = t.get_reg(1);
+    t.ret_u32(b ? (a / b) : 0);
+}
+void hle_aeabi_idivmod(GuestThread& t) {
+    int32_t a = static_cast<int32_t>(t.get_reg(0)), b = static_cast<int32_t>(t.get_reg(1));
+    int32_t q = b ? (a / b) : 0;
+    int32_t r = b ? (a % b) : 0;
+    t.set_reg(0, static_cast<uint32_t>(q));
+    t.set_reg(1, static_cast<uint32_t>(r));
+}
+void hle_aeabi_uidivmod(GuestThread& t) {
+    uint32_t a = t.get_reg(0), b = t.get_reg(1);
+    uint32_t q = b ? (a / b) : 0;
+    uint32_t r = b ? (a % b) : 0;
+    t.set_reg(0, q);
+    t.set_reg(1, r);
+}
+void hle_aeabi_ldivmod(GuestThread& t) {
+    int64_t a = static_cast<int64_t>(t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32));
+    int64_t b = static_cast<int64_t>(t.get_reg(2) | (uint64_t(t.get_reg(3)) << 32));
+    uint64_t q = b ? static_cast<uint64_t>(a / b) : 0;
+    uint64_t r = b ? static_cast<uint64_t>(a % b) : 0;
+    t.set_reg(0, static_cast<uint32_t>(q));
+    t.set_reg(1, static_cast<uint32_t>(q >> 32));
+    t.set_reg(2, static_cast<uint32_t>(r));
+    t.set_reg(3, static_cast<uint32_t>(r >> 32));
+}
+void hle_aeabi_uldivmod(GuestThread& t) {
+    uint64_t a = t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32);
+    uint64_t b = t.get_reg(2) | (uint64_t(t.get_reg(3)) << 32);
+    uint64_t q = b ? (a / b) : 0;
+    uint64_t r = b ? (a % b) : 0;
+    t.set_reg(0, static_cast<uint32_t>(q));
+    t.set_reg(1, static_cast<uint32_t>(q >> 32));
+    t.set_reg(2, static_cast<uint32_t>(r));
+    t.set_reg(3, static_cast<uint32_t>(r >> 32));
+}
+
+void hle_aeabi_f2d(GuestThread& t) { t.ret_f64(static_cast<double>(u2f(t.get_reg(0)))); }
+void hle_aeabi_d2f(GuestThread& t) { t.ret_f32(static_cast<float>(u2d(t.get_reg(0), t.get_reg(1)))); }
+void hle_aeabi_i2d(GuestThread& t) { t.ret_f64(static_cast<double>(static_cast<int32_t>(t.get_reg(0)))); }
+void hle_aeabi_ui2d(GuestThread& t) { t.ret_f64(static_cast<double>(t.get_reg(0))); }
+void hle_aeabi_l2d(GuestThread& t) { t.ret_f64(static_cast<double>(static_cast<int64_t>(t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32)))); }
+void hle_aeabi_ul2d(GuestThread& t) { t.ret_f64(static_cast<double>(t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32))); }
+void hle_aeabi_d2iz(GuestThread& t) { t.ret_s32(static_cast<int32_t>(u2d(t.get_reg(0), t.get_reg(1)))); }
+void hle_aeabi_d2uiz(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(u2d(t.get_reg(0), t.get_reg(1)))); }
+void hle_aeabi_d2lz(GuestThread& t) { t.ret_u64(static_cast<uint64_t>(static_cast<int64_t>(u2d(t.get_reg(0), t.get_reg(1))))); }
+void hle_aeabi_d2ulz(GuestThread& t) { t.ret_u64(static_cast<uint64_t>(u2d(t.get_reg(0), t.get_reg(1)))); }
+void hle_aeabi_i2f(GuestThread& t) { t.ret_f32(static_cast<float>(static_cast<int32_t>(t.get_reg(0)))); }
+void hle_aeabi_ui2f(GuestThread& t) { t.ret_f32(static_cast<float>(t.get_reg(0))); }
+void hle_aeabi_l2f(GuestThread& t) { t.ret_f32(static_cast<float>(static_cast<int64_t>(t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32)))); }
+void hle_aeabi_ul2f(GuestThread& t) { t.ret_f32(static_cast<float>(t.get_reg(0) | (uint64_t(t.get_reg(1)) << 32))); }
+void hle_aeabi_f2iz(GuestThread& t) { t.ret_s32(static_cast<int32_t>(u2f(t.get_reg(0)))); }
+void hle_aeabi_f2uiz(GuestThread& t) { t.ret_u32(static_cast<uint32_t>(u2f(t.get_reg(0)))); }
+void hle_aeabi_f2lz(GuestThread& t) { t.ret_u64(static_cast<uint64_t>(static_cast<int64_t>(u2f(t.get_reg(0))))); }
+void hle_aeabi_f2ulz(GuestThread& t) { t.ret_u64(static_cast<uint64_t>(u2f(t.get_reg(0)))); }
+
+void hle_aeabi_dadd(GuestThread& t) { t.ret_f64(u2d(t.get_reg(0), t.get_reg(1)) + u2d(t.get_reg(2), t.get_reg(3))); }
+void hle_aeabi_dsub(GuestThread& t) { t.ret_f64(u2d(t.get_reg(0), t.get_reg(1)) - u2d(t.get_reg(2), t.get_reg(3))); }
+void hle_aeabi_drsub(GuestThread& t) { t.ret_f64(u2d(t.get_reg(2), t.get_reg(3)) - u2d(t.get_reg(0), t.get_reg(1))); }
+void hle_aeabi_dmul(GuestThread& t) { t.ret_f64(u2d(t.get_reg(0), t.get_reg(1)) * u2d(t.get_reg(2), t.get_reg(3))); }
+void hle_aeabi_ddiv(GuestThread& t) { t.ret_f64(u2d(t.get_reg(0), t.get_reg(1)) / u2d(t.get_reg(2), t.get_reg(3))); }
+void hle_aeabi_dcmpeq(GuestThread& t) { t.ret_s32(u2d(t.get_reg(0), t.get_reg(1)) == u2d(t.get_reg(2), t.get_reg(3)) ? 1 : 0); }
+void hle_aeabi_dcmplt(GuestThread& t) { t.ret_s32(u2d(t.get_reg(0), t.get_reg(1)) < u2d(t.get_reg(2), t.get_reg(3)) ? 1 : 0); }
+void hle_aeabi_dcmple(GuestThread& t) { t.ret_s32(u2d(t.get_reg(0), t.get_reg(1)) <= u2d(t.get_reg(2), t.get_reg(3)) ? 1 : 0); }
+void hle_aeabi_dcmpge(GuestThread& t) { t.ret_s32(u2d(t.get_reg(0), t.get_reg(1)) >= u2d(t.get_reg(2), t.get_reg(3)) ? 1 : 0); }
+void hle_aeabi_dcmpgt(GuestThread& t) { t.ret_s32(u2d(t.get_reg(0), t.get_reg(1)) > u2d(t.get_reg(2), t.get_reg(3)) ? 1 : 0); }
+void hle_aeabi_dcmpun(GuestThread& t) {
+    double a = u2d(t.get_reg(0), t.get_reg(1)), b = u2d(t.get_reg(2), t.get_reg(3));
+    t.ret_s32((std::isnan(a) || std::isnan(b)) ? 1 : 0);
+}
+
+void hle_aeabi_fadd(GuestThread& t) { t.ret_f32(u2f(t.get_reg(0)) + u2f(t.get_reg(1))); }
+void hle_aeabi_fsub(GuestThread& t) { t.ret_f32(u2f(t.get_reg(0)) - u2f(t.get_reg(1))); }
+void hle_aeabi_frsub(GuestThread& t) { t.ret_f32(u2f(t.get_reg(1)) - u2f(t.get_reg(0))); }
+void hle_aeabi_fmul(GuestThread& t) { t.ret_f32(u2f(t.get_reg(0)) * u2f(t.get_reg(1))); }
+void hle_aeabi_fdiv(GuestThread& t) { t.ret_f32(u2f(t.get_reg(0)) / u2f(t.get_reg(1))); }
+void hle_aeabi_fcmpeq(GuestThread& t) { t.ret_s32(u2f(t.get_reg(0)) == u2f(t.get_reg(1)) ? 1 : 0); }
+void hle_aeabi_fcmplt(GuestThread& t) { t.ret_s32(u2f(t.get_reg(0)) < u2f(t.get_reg(1)) ? 1 : 0); }
+void hle_aeabi_fcmple(GuestThread& t) { t.ret_s32(u2f(t.get_reg(0)) <= u2f(t.get_reg(1)) ? 1 : 0); }
+void hle_aeabi_fcmpge(GuestThread& t) { t.ret_s32(u2f(t.get_reg(0)) >= u2f(t.get_reg(1)) ? 1 : 0); }
+void hle_aeabi_fcmpgt(GuestThread& t) { t.ret_s32(u2f(t.get_reg(0)) > u2f(t.get_reg(1)) ? 1 : 0); }
+void hle_aeabi_fcmpun(GuestThread& t) {
+    float a = u2f(t.get_reg(0)), b = u2f(t.get_reg(1));
+    t.ret_s32((std::isnan(a) || std::isnan(b)) ? 1 : 0);
 }
 
 // ---------- Signals / Setjmp / Unwind / Dl / Qsort ----------
@@ -1784,10 +2063,119 @@ void hle_pthread_setspecific(GuestThread& t) {
     }
     t.ret_s32(pthread_setspecific(hk, reinterpret_cast<const void*>(static_cast<uintptr_t>(t.get_reg(1)))));
 }
+void hle_ptrace(GuestThread& t) { t.ret_s32(0); }
+void hle_system(GuestThread& t) { t.ret_s32(-1); }
+
+void hle_pthread_attr_setschedpolicy(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_attr_setschedparam(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_condattr_init(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_condattr_destroy(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_condattr_setclock(GuestThread& t) { t.ret_s32(0); }
+void hle_pthread_setname_np(GuestThread& t) {
+    uint32_t tid = t.get_reg(0);
+    const char* name = guest_str(t.get_reg(1));
+    pthread_t pt{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_threads.find(tid);
+        if (it != g_threads.end()) { pt = it->second; found = true; }
+    }
+    if (!found || !name) { t.ret_s32(0); return; }
+    char short_name[16];
+    std::snprintf(short_name, sizeof(short_name), "%s", name);
+    t.ret_s32(pthread_setname_np(pt, short_name));
+}
 void hle_pthread_getschedparam(GuestThread& t) { t.ret_s32(0); }
 void hle_pthread_setschedparam(GuestThread& t) { t.ret_s32(0); }
 void hle_sched_get_priority_min(GuestThread& t) { t.ret_s32(sched_get_priority_min(static_cast<int>(t.get_reg(0)))); }
 void hle_sched_yield(GuestThread& t) { t.ret_s32(sched_yield()); }
+
+// POSIX semaphores (Bionic32 sem_t is 4 bytes; store host sem_t* out-of-band)
+constexpr uint32_t SEM_TAG = 0x53454D31u;
+std::unordered_map<uint32_t, sem_t*> g_sem_map;
+
+sem_t* lookup_sem(uint32_t va) {
+    if (!va) return nullptr;
+    std::lock_guard<std::mutex> lock(g_pt_mutex);
+    if (guest_read<uint32_t>(va) != SEM_TAG) return nullptr;
+    auto it = g_sem_map.find(va);
+    return (it != g_sem_map.end()) ? it->second : nullptr;
+}
+
+void hle_sem_init(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    int pshared = static_cast<int>(t.get_reg(1));
+    unsigned int val = t.get_reg(2);
+    if (!va) { set_guest_errno(t, EINVAL); t.ret_s32(-1); return; }
+    auto* s = new sem_t;
+    if (sem_init(s, pshared, val) != 0) {
+        set_guest_errno(t, errno);
+        delete s;
+        t.ret_s32(-1);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto old_it = g_sem_map.find(va);
+        if (old_it != g_sem_map.end()) {
+            sem_destroy(old_it->second);
+            delete old_it->second;
+        }
+        g_sem_map[va] = s;
+        guest_write<uint32_t>(va, SEM_TAG);
+    }
+    t.ret_s32(0);
+}
+void hle_sem_destroy(GuestThread& t) {
+    uint32_t va = t.get_reg(0);
+    sem_t* s = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_pt_mutex);
+        auto it = g_sem_map.find(va);
+        if (it != g_sem_map.end()) { s = it->second; g_sem_map.erase(it); }
+        if (va) guest_write<uint32_t>(va, 0);
+    }
+    if (!s) { set_guest_errno(t, EINVAL); t.ret_s32(-1); return; }
+    int r = sem_destroy(s);
+    if (r < 0) set_guest_errno(t, errno);
+    delete s;
+    t.ret_s32(r);
+}
+void hle_sem_wait(GuestThread& t) {
+    sem_t* s = lookup_sem(t.get_reg(0));
+    int r = s ? sem_wait(s) : -1;
+    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    t.ret_s32(r);
+}
+void hle_sem_trywait(GuestThread& t) {
+    sem_t* s = lookup_sem(t.get_reg(0));
+    int r = s ? sem_trywait(s) : -1;
+    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    t.ret_s32(r);
+}
+void hle_sem_timedwait(GuestThread& t) {
+    sem_t* s = lookup_sem(t.get_reg(0));
+    BionicTimespec32 ts32 = guest_read<BionicTimespec32>(t.get_reg(1));
+    struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
+    int r = s ? sem_timedwait(s, &ts) : -1;
+    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    t.ret_s32(r);
+}
+void hle_sem_post(GuestThread& t) {
+    sem_t* s = lookup_sem(t.get_reg(0));
+    int r = s ? sem_post(s) : -1;
+    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    t.ret_s32(r);
+}
+void hle_sem_getvalue(GuestThread& t) {
+    sem_t* s = lookup_sem(t.get_reg(0));
+    int sval = 0;
+    int r = s ? sem_getvalue(s, &sval) : -1;
+    if (r < 0) set_guest_errno(t, s ? errno : EINVAL);
+    else if (t.get_reg(1)) guest_write<int32_t>(t.get_reg(1), sval);
+    t.ret_s32(r);
+}
 
 } // namespace
 
@@ -1800,6 +2188,20 @@ void register_hle_libc() {
     uint32_t pagesz_va = guest_alloc_hle_data(4, 4);
     guest_write<uint32_t>(pagesz_va, 4096u);
     register_hle_data_symbol("__page_size", pagesz_va);
+
+    uint32_t dso_va = guest_alloc_hle_data(4, 4);
+    guest_write<uint32_t>(dso_va, 0u);
+    register_hle_data_symbol("__dso_handle", dso_va);
+
+    tzset();
+    uint32_t tz_va = guest_alloc_hle_data(4, 4);
+    guest_write<int32_t>(tz_va, static_cast<int32_t>(::timezone));
+    register_hle_data_symbol("timezone", tz_va);
+
+    uint32_t tzname_va = guest_alloc_hle_data(8, 4);
+    guest_write<uint32_t>(tzname_va, guest_intern_string(::tzname[0] ? ::tzname[0] : "UTC"));
+    guest_write<uint32_t>(tzname_va + 4, guest_intern_string(::tzname[1] ? ::tzname[1] : "UTC"));
+    register_hle_data_symbol("tzname", tzname_va);
 
     g_sF_va = guest_alloc_hle_data(BIONIC_FILE_SIZE * 3, 8);
     for (int i = 0; i < 3; ++i) {
@@ -1844,13 +2246,34 @@ void register_hle_libc() {
 
 #define REG(name) register_hle_function(#name, hle_##name)
     REG(malloc); REG(calloc); REG(realloc); REG(free); REG(strdup);
+    REG(memalign); REG(posix_memalign); REG(mallinfo);
+    register_hle_function("_Znwj", hle_cxx_new);
+    register_hle_function("_Znaj", hle_cxx_new);
+    register_hle_function("_ZdlPv", hle_cxx_delete);
+    register_hle_function("_ZdaPv", hle_cxx_delete);
+    register_hle_function("__cxa_pure_virtual", hle_cxa_pure_virtual);
+    register_hle_function("__aeabi_atexit", hle_cxa_atexit);
+
     REG(mmap); REG(munmap); REG(mremap); REG(mlock); REG(munlock);
-    REG(memcpy); REG(memmove); REG(memset); REG(memchr); REG(memcmp);
-    REG(strlen); REG(strcpy); REG(strncpy); REG(strcat); REG(strlcat);
+    REG(memcpy); REG(memmove); REG(memset); REG(memchr); REG(memmem); REG(memcmp);
+    register_hle_function("__aeabi_memcpy", hle_memcpy);
+    register_hle_function("__aeabi_memcpy4", hle_memcpy);
+    register_hle_function("__aeabi_memcpy8", hle_memcpy);
+    register_hle_function("__aeabi_memmove", hle_memmove);
+    register_hle_function("__aeabi_memmove4", hle_memmove);
+    register_hle_function("__aeabi_memmove8", hle_memmove);
+    register_hle_function("__aeabi_memset", hle_aeabi_memset);
+    register_hle_function("__aeabi_memset4", hle_aeabi_memset);
+    register_hle_function("__aeabi_memset8", hle_aeabi_memset);
+    register_hle_function("__aeabi_memclr", hle_aeabi_memclr);
+    register_hle_function("__aeabi_memclr4", hle_aeabi_memclr);
+    register_hle_function("__aeabi_memclr8", hle_aeabi_memclr);
+    REG(strlen); REG(strcpy); REG(strncpy); REG(strcat); REG(strncat); REG(strlcat);
+    REG(strspn); REG(strcspn);
     REG(strcmp); REG(strncmp); REG(strcasecmp); REG(strncasecmp);
     REG(strchr); REG(strrchr); REG(strstr); REG(strpbrk); REG(strcoll); REG(strxfrm);
     REG(strtok); REG(strtok_r); REG(strerror); REG(strerror_r);
-    REG(atoi); REG(atol); REG(strtol); REG(strtoul); REG(strtoll); REG(strtod);
+    REG(atoi); REG(atol); REG(strtol); REG(strtoul); REG(strtoll); REG(strtoull); REG(strtod); REG(wcstol);
     REG(isalnum); REG(isalpha); REG(isgraph); REG(islower); REG(isprint);
     REG(isspace); REG(isupper); REG(isxdigit); REG(tolower); REG(toupper);
     REG(iswctype); REG(wctype); REG(towlower); REG(towupper);
@@ -1859,12 +2282,13 @@ void register_hle_libc() {
     REG(wmemchr); REG(wmemcmp); REG(wmemcpy); REG(wmemmove); REG(wmemset);
 
     REG(vsnprintf); REG(snprintf); REG(vsprintf); REG(sprintf);
-    REG(vfprintf); REG(fprintf); REG(printf); REG(swprintf); REG(sscanf);
+    REG(vfprintf); REG(fprintf); REG(printf); REG(swprintf); REG(sscanf); REG(fscanf);
+    register_hle_function("__android_log_write", hle_android_log_write);
     register_hle_function("__android_log_print", hle_android_log_print);
     register_hle_function("__android_log_vprint", hle_android_log_vprint);
 
-    REG(fopen); REG(fdopen); REG(popen); REG(pclose); REG(fclose);
-    REG(fread); REG(fwrite); REG(fseek); REG(fseeko); REG(ftell); REG(ftello);
+    REG(fopen); REG(fdopen); REG(freopen); REG(tmpfile); REG(tmpnam); REG(popen); REG(pclose); REG(fclose);
+    REG(fread); REG(fwrite); REG(fseek); REG(fseeko); REG(ftell); REG(ftello); REG(rewind);
     REG(fflush); REG(feof); REG(ferror); REG(fileno); REG(clearerr); REG(fgets); REG(fputc); REG(fputs);
     REG(getc); REG(putc); REG(putchar); REG(puts); REG(ungetc);
     REG(getwc); REG(putwc); REG(ungetwc); REG(setvbuf); REG(perror);
@@ -1884,7 +2308,7 @@ void register_hle_libc() {
 
     REG(getenv); REG(setenv); REG(unsetenv); REG(setlocale);
     REG(getpid); REG(gettid); REG(getuid); REG(geteuid); REG(getgid); REG(getegid);
-    REG(getpwuid); REG(sysconf); REG(syslog); REG(syscall);
+    REG(getpwuid); REG(sysconf); REG(syslog); REG(syscall); REG(ptrace); REG(system);
 
     REG(socket); REG(bind); REG(listen); REG(accept); REG(connect); REG(shutdown);
     REG(send); REG(sendto); REG(sendmsg); REG(sendfile);
@@ -1893,11 +2317,71 @@ void register_hle_libc() {
     REG(getaddrinfo); REG(freeaddrinfo); REG(gethostbyname); REG(gethostname);
     REG(inet_addr); REG(inet_ntoa);
 
-    REG(acos); REG(acosf); REG(asin); REG(asinf); REG(atan); REG(atan2); REG(atan2f);
-    REG(ceil); REG(ceilf); REG(cos); REG(cosf); REG(exp); REG(expf);
-    REG(floor); REG(floorf); REG(fmod); REG(fmodf); REG(ldexp);
-    REG(log); REG(log10); REG(logf); REG(modff); REG(pow); REG(powf);
-    REG(sin); REG(sinf); REG(sinh); REG(sqrt); REG(sqrtf); REG(tan);
+    REG(acos); REG(acosf); REG(asin); REG(asinf); REG(atan); REG(atanf); REG(atan2); REG(atan2f);
+    REG(ceil); REG(ceilf); REG(cos); REG(cosf); REG(cosh); REG(coshf); REG(exp); REG(expf);
+    REG(exp2); REG(exp2f); REG(fabsf); REG(floor); REG(floorf); REG(fmod); REG(fmodf);
+    REG(frexp); REG(frexpf); REG(ldexp); REG(ldexpf);
+    REG(log); REG(log2); REG(log2f); REG(log10); REG(log10f); REG(logf);
+    REG(modf); REG(modff); REG(pow); REG(powf); REG(rint); REG(rintf); REG(round); REG(roundf);
+    REG(sin); REG(sinf); REG(sinh); REG(sinhf); REG(sqrt); REG(sqrtf);
+    REG(tan); REG(tanf); REG(tanh); REG(tanhf); REG(trunc); REG(truncf);
+    REG(hypot); REG(hypotf); REG(cbrt); REG(cbrtf);
+    REG(isnan); REG(isinf); REG(isfinite);
+    register_hle_function("__isnan", hle_isnan);
+    register_hle_function("__isnanl", hle_isnan);
+    register_hle_function("__isnanf", hle_isnanf);
+    register_hle_function("__isinf", hle_isinf);
+    register_hle_function("__isinfl", hle_isinf);
+    register_hle_function("__isinff", hle_isinff);
+    register_hle_function("__isfinite", hle_isfinite);
+    register_hle_function("__isfinitef", hle_isfinitef);
+
+    register_hle_function("__aeabi_idiv", hle_aeabi_idiv);
+    register_hle_function("__aeabi_uidiv", hle_aeabi_uidiv);
+    register_hle_function("__aeabi_idivmod", hle_aeabi_idivmod);
+    register_hle_function("__aeabi_uidivmod", hle_aeabi_uidivmod);
+    register_hle_function("__aeabi_ldivmod", hle_aeabi_ldivmod);
+    register_hle_function("__aeabi_uldivmod", hle_aeabi_uldivmod);
+    register_hle_function("__aeabi_f2d", hle_aeabi_f2d);
+    register_hle_function("__aeabi_d2f", hle_aeabi_d2f);
+    register_hle_function("__aeabi_i2d", hle_aeabi_i2d);
+    register_hle_function("__aeabi_ui2d", hle_aeabi_ui2d);
+    register_hle_function("__aeabi_l2d", hle_aeabi_l2d);
+    register_hle_function("__aeabi_ul2d", hle_aeabi_ul2d);
+    register_hle_function("__aeabi_d2iz", hle_aeabi_d2iz);
+    register_hle_function("__aeabi_d2uiz", hle_aeabi_d2uiz);
+    register_hle_function("__aeabi_d2lz", hle_aeabi_d2lz);
+    register_hle_function("__aeabi_d2ulz", hle_aeabi_d2ulz);
+    register_hle_function("__aeabi_i2f", hle_aeabi_i2f);
+    register_hle_function("__aeabi_ui2f", hle_aeabi_ui2f);
+    register_hle_function("__aeabi_l2f", hle_aeabi_l2f);
+    register_hle_function("__aeabi_ul2f", hle_aeabi_ul2f);
+    register_hle_function("__aeabi_f2iz", hle_aeabi_f2iz);
+    register_hle_function("__aeabi_f2uiz", hle_aeabi_f2uiz);
+    register_hle_function("__aeabi_f2lz", hle_aeabi_f2lz);
+    register_hle_function("__aeabi_f2ulz", hle_aeabi_f2ulz);
+    register_hle_function("__aeabi_dadd", hle_aeabi_dadd);
+    register_hle_function("__aeabi_dsub", hle_aeabi_dsub);
+    register_hle_function("__aeabi_drsub", hle_aeabi_drsub);
+    register_hle_function("__aeabi_dmul", hle_aeabi_dmul);
+    register_hle_function("__aeabi_ddiv", hle_aeabi_ddiv);
+    register_hle_function("__aeabi_dcmpeq", hle_aeabi_dcmpeq);
+    register_hle_function("__aeabi_dcmplt", hle_aeabi_dcmplt);
+    register_hle_function("__aeabi_dcmple", hle_aeabi_dcmple);
+    register_hle_function("__aeabi_dcmpge", hle_aeabi_dcmpge);
+    register_hle_function("__aeabi_dcmpgt", hle_aeabi_dcmpgt);
+    register_hle_function("__aeabi_dcmpun", hle_aeabi_dcmpun);
+    register_hle_function("__aeabi_fadd", hle_aeabi_fadd);
+    register_hle_function("__aeabi_fsub", hle_aeabi_fsub);
+    register_hle_function("__aeabi_frsub", hle_aeabi_frsub);
+    register_hle_function("__aeabi_fmul", hle_aeabi_fmul);
+    register_hle_function("__aeabi_fdiv", hle_aeabi_fdiv);
+    register_hle_function("__aeabi_fcmpeq", hle_aeabi_fcmpeq);
+    register_hle_function("__aeabi_fcmplt", hle_aeabi_fcmplt);
+    register_hle_function("__aeabi_fcmple", hle_aeabi_fcmple);
+    register_hle_function("__aeabi_fcmpge", hle_aeabi_fcmpge);
+    register_hle_function("__aeabi_fcmpgt", hle_aeabi_fcmpgt);
+    register_hle_function("__aeabi_fcmpun", hle_aeabi_fcmpun);
 
     REG(abort); REG(exit); REG(raise); REG(bsd_signal); REG(sigaction);
     REG(setjmp); REG(longjmp);
@@ -1914,15 +2398,19 @@ void register_hle_libc() {
     REG(pthread_mutexattr_init); REG(pthread_mutexattr_destroy); REG(pthread_mutexattr_settype);
     REG(pthread_mutex_init); REG(pthread_mutex_destroy); REG(pthread_mutex_lock);
     REG(pthread_mutex_trylock); REG(pthread_mutex_unlock);
+    REG(pthread_condattr_init); REG(pthread_condattr_destroy); REG(pthread_condattr_setclock);
     REG(pthread_cond_init); REG(pthread_cond_destroy); REG(pthread_cond_signal);
     REG(pthread_cond_broadcast); REG(pthread_cond_wait); REG(pthread_cond_timedwait);
     REG(pthread_attr_init); REG(pthread_attr_destroy); REG(pthread_attr_getdetachstate);
     REG(pthread_attr_setdetachstate); REG(pthread_attr_setstacksize);
+    REG(pthread_attr_setschedpolicy); REG(pthread_attr_setschedparam);
     REG(pthread_create); REG(pthread_join); REG(pthread_detach); REG(pthread_exit);
-    REG(pthread_self); REG(pthread_equal); REG(pthread_once);
+    REG(pthread_self); REG(pthread_equal); REG(pthread_once); REG(pthread_setname_np);
     REG(pthread_key_create); REG(pthread_key_delete); REG(pthread_getspecific); REG(pthread_setspecific);
     REG(pthread_getschedparam); REG(pthread_setschedparam);
     REG(sched_get_priority_min); REG(sched_yield);
+    REG(sem_init); REG(sem_destroy); REG(sem_wait); REG(sem_trywait); REG(sem_timedwait);
+    REG(sem_post); REG(sem_getvalue);
 #undef REG
 }
 

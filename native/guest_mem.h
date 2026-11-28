@@ -113,4 +113,9 @@ void free_thread_slot(ThreadSlot* slot);
 // Helper to write a 32-bit SVC thunk at HLE thunk slot `idx`
 uint32_t guest_register_svc_slot(uint32_t idx);
 
+// Shared 64-bit <-> 32-bit opaque host pointer handle table
+uint32_t intern_opaque_handle(void* host_ptr);
+void*    lookup_opaque_handle(uint32_t handle);
+void     erase_opaque_handle(uint32_t handle);
+
 } // namespace tinydroid32

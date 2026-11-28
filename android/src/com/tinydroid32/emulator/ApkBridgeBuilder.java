@@ -15,12 +15,14 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.cert.CertificateFactory;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -195,7 +197,7 @@ public final class ApkBridgeBuilder {
         }
 
         if (cb != null) cb.onProgress(85, "Signing APK (Scheme v2)...");
-        signApkV2(unsignedTmp, outApk);
+        signApkV2(ctx, unsignedTmp, outApk);
         unsignedTmp.delete();
 
         if (cb != null) cb.onProgress(100, "Ready: " + outApk.getName());
@@ -259,7 +261,33 @@ public final class ApkBridgeBuilder {
     }
 
     // ---------- Self-contained APK Signature Scheme v2 Signer ----------
-    private static void signApkV2(File inApk, File outApk) throws Exception {
+    private static void loadOrCreateSigningKey(Context ctx, PrivateKey[] outPriv, byte[][] outCert) throws Exception {
+        File keyFile = new File(ctx.getFilesDir(), "tinydroid32_key.pk8");
+        File certFile = new File(ctx.getFilesDir(), "tinydroid32_cert.der");
+        if (keyFile.exists() && certFile.exists()) {
+            try {
+                byte[] privBytes = readFile(keyFile);
+                byte[] certBytes = readFile(certFile);
+                PrivateKey priv = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(privBytes));
+                outPriv[0] = priv;
+                outCert[0] = certBytes;
+                return;
+            } catch (Exception ignored) {
+                // Regenerate if corrupted
+            }
+        }
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        byte[] certDer = buildSelfSignedX509(kp);
+        byte[] privDer = kp.getPrivate().getEncoded();
+        try (FileOutputStream fos = new FileOutputStream(keyFile)) { fos.write(privDer); }
+        try (FileOutputStream fos = new FileOutputStream(certFile)) { fos.write(certDer); }
+        outPriv[0] = kp.getPrivate();
+        outCert[0] = certDer;
+    }
+
+    private static void signApkV2(Context ctx, File inApk, File outApk) throws Exception {
         try (RandomAccessFile raf = new RandomAccessFile(inApk, "r")) {
             long len = raf.length();
             if (len > Integer.MAX_VALUE - 1024) throw new IllegalStateException("APK too large");
@@ -284,15 +312,14 @@ public final class ApkBridgeBuilder {
             raf.seek(cdOffset);
             raf.readFully(cdBytes);
 
-            // Generate ephemeral RSA-2048 key + minimal self-signed X.509 cert
-            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-            kpg.initialize(2048);
-            KeyPair kp = kpg.generateKeyPair();
-            byte[] certDer = buildSelfSignedX509(kp);
+            // Load persistent RSA-2048 key + X.509 cert (so bridged APK updates keep the same signature)
+            PrivateKey[] privOut = new PrivateKey[1];
+            byte[][] certOut = new byte[1][];
+            loadOrCreateSigningKey(ctx, privOut, certOut);
 
             // Compute v2 content digest (1 MB chunks over [0..cdOffset), cdBytes, eocd)
             byte[] topDigest = computeV2Digest(raf, cdOffset, cdBytes, eocd);
-            byte[] signerBlock = buildV2SignerBlock(kp.getPrivate(), certDer, topDigest);
+            byte[] signerBlock = buildV2SignerBlock(privOut[0], certOut[0], topDigest);
             byte[] apkSigBlock = buildApkSigningBlock(0x7109871a, signerBlock);
 
             // Update EOCD cdOffset to cdOffset + apkSigBlock.length

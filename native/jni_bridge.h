@@ -14,6 +14,7 @@ void init_jni_bridge(JavaVM* host_vm);
 // Wrap a host JNIEnv* / JavaVM* into 32-bit guest pointers
 uint32_t get_guest_javavm();
 uint32_t wrap_host_jnienv(JNIEnv* env);
+JNIEnv*  get_current_host_jnienv();
 
 // Wrap/unwrap jobject handles between 64-bit host and 32-bit guest
 uint32_t wrap_jobject(JNIEnv* env, jobject obj);         // local ref (auto-freed on frame pop)

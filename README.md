@@ -22,8 +22,9 @@ TinyDroid32 solves this by relocating the APK's 32-bit native libraries into `as
    ├── Out-of-Band Guest Heap Allocator & Linux ARM32 kuser Helpers (0xFFFF0Fxx)
    ├── ELF32 Loader (ET_DYN, PT_LOAD, DT_HASH/DT_GNU_HASH, DT_NEEDED, PT_ARM_EXIDX)
    ├── Bidirectional 32<->64 JNI Bridge & Scoped ARM64 JIT Trampolines
-   ├── HLE Bionic32 (libc, libm, pthread, __sFILE sync, fcntl, sockets, dlopen)
-   └── Hardware Pass-Through: Mali/Adreno EGL + GLES 2.0 (shadow glMapBufferOES) & OpenSL ES
+   ├── HLE Bionic32 (libc, libm, pthread, sem_*, __aeabi_*, __sFILE, fcntl, sockets, dlopen)
+   ├── Android NDK HLE (ANativeWindow, AAssetManager/AAsset, AndroidBitmap)
+   └── Hardware Pass-Through: Mali/Adreno EGL 1.4 + GLES 2.0 (shadow glMapBufferOES) & OpenSL ES
         │
         ▼
   assets/tinydroid32/armeabi-v7a/libgame.so  (Guest 32-bit ARM binary)

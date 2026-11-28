@@ -12,6 +12,7 @@ namespace tinydroid32 {
 void register_hle_libc();
 void register_hle_gles();
 void register_hle_opensles();
+void register_hle_android();
 } // namespace tinydroid32
 
 int main(int argc, char** argv) {
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
     register_hle_libc();
     register_hle_gles();
     register_hle_opensles();
+    register_hle_android();
     init_elf_loader();
     init_jni_bridge(nullptr);
 

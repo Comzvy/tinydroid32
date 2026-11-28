@@ -20,6 +20,7 @@ namespace tinydroid32 {
 void register_hle_libc();
 void register_hle_gles();
 void register_hle_opensles();
+void register_hle_android();
 
 namespace {
 
@@ -121,6 +122,12 @@ thread_local JNIEnv* tl_host_env = nullptr;
 thread_local uint32_t tl_guest_env_va = 0;
 
 inline JNIEnv* get_host_env(GuestThread&) {
+    return get_current_host_jnienv();
+}
+
+} // namespace
+
+JNIEnv* get_current_host_jnienv() {
     if (tl_host_env) return tl_host_env;
     if (g_host_vm) {
         JNIEnv* env = nullptr;
@@ -135,6 +142,8 @@ inline JNIEnv* get_host_env(GuestThread&) {
     }
     return nullptr;
 }
+
+namespace {
 
 inline uint32_t wrap_mid(jmethodID mid, const char* sig) {
     if (!mid) return 0;
@@ -1415,6 +1424,7 @@ jint tinydroid32_shim_onload(JavaVM* vm, const char* lib_name) {
             register_hle_libc();
             register_hle_gles();
             register_hle_opensles();
+            register_hle_android();
             init_elf_loader();
             init_jni_bridge(vm);
             g_core_ready = true;

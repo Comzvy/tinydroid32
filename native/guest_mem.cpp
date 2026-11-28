@@ -445,4 +445,41 @@ void free_thread_slot(ThreadSlot* slot) {
          PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 }
 
+namespace {
+std::mutex g_opaque_mutex;
+std::unordered_map<uintptr_t, uint32_t> g_opaque_to_32;
+std::vector<uintptr_t> g_opaque_from_32 = {0};
+} // namespace
+
+uint32_t intern_opaque_handle(void* host_ptr) {
+    if (!host_ptr) return 0;
+    uintptr_t v = reinterpret_cast<uintptr_t>(host_ptr);
+    std::lock_guard<std::mutex> lock(g_opaque_mutex);
+    auto it = g_opaque_to_32.find(v);
+    if (it != g_opaque_to_32.end()) return it->second;
+    uint32_t h = static_cast<uint32_t>(g_opaque_from_32.size());
+    g_opaque_from_32.push_back(v);
+    g_opaque_to_32[v] = h;
+    return h;
+}
+
+void* lookup_opaque_handle(uint32_t handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::mutex> lock(g_opaque_mutex);
+    if (handle < g_opaque_from_32.size()) {
+        return reinterpret_cast<void*>(g_opaque_from_32[handle]);
+    }
+    return nullptr;
+}
+
+void erase_opaque_handle(uint32_t handle) {
+    if (!handle) return;
+    std::lock_guard<std::mutex> lock(g_opaque_mutex);
+    if (handle < g_opaque_from_32.size()) {
+        uintptr_t v = g_opaque_from_32[handle];
+        if (v) g_opaque_to_32.erase(v);
+        g_opaque_from_32[handle] = 0;
+    }
+}
+
 } // namespace tinydroid32

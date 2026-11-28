@@ -9,9 +9,10 @@ C++20 ARM32-on-ARM64 emulation runtime built around Dynarmic's A32 JIT.
 | `guest_mem.h/.cpp` | 4 GB flat guest address space (`fastmem`), out-of-band host-metadata heap allocator (`malloc`/`calloc`/`realloc`/`memalign`/`free`), ARM32 kuser helpers (`0xFFFF0Fxx`), and HLE thunk/string interning. |
 | `cpu_thread.h/.cpp` | Per-thread Dynarmic A32 JIT instance, `ExclusiveMonitor`, `SVC` syscall/HLE trampoline dispatch, and crash backtrace reporting. |
 | `elf32_loader.h/.cpp` | ARM32 `ET_DYN` ELF loader (`PT_LOAD`, `PT_ARM_EXIDX`, `DT_HASH` + `DT_GNU_HASH`, `DT_NEEDED` recursive loading, `DT_REL`/`DT_JMPREL`, `DT_INIT_ARRAY`) and ZIP/APK `libz.so` extraction. |
-| `hle_libc.cpp` | Bionic32 HLE (`libc`, `libm`, `pthread`, `struct __sFILE` `_file`/`_flags` sync, `errno`, `fcntl`, `stat`/`dirent`, `socket`/`getaddrinfo`, `setjmp`/`longjmp`, `dlopen`/`dlsym`). |
-| `hle_gles.cpp` | Hardware EGL + OpenGL ES 1.1/2.0 pass-through with per-buffer shadow-mapped `glMapBufferOES` / `glMapBufferRangeEXT`. |
+| `hle_libc.cpp` | Bionic32 HLE (`libc`, `libm`, `pthread`, POSIX semaphores `sem_*`, ARM32 EABI `__aeabi_*` helpers, `struct __sFILE` `_file`/`_flags` sync, `errno`, `fcntl`, `stat`/`dirent`, `socket`/`getaddrinfo`, `setjmp`/`longjmp`, `dlopen`/`dlsym`). |
+| `hle_gles.cpp` | Hardware EGL 1.4 + OpenGL ES 1.1/2.0 pass-through with per-buffer shadow-mapped `glMapBufferOES` / `glMapBufferRangeEXT`. |
 | `hle_opensles.cpp` | Hardware OpenSL ES pass-through (`slCreateEngine` + COM-style interface thunks). |
+| `hle_android.cpp` | Android NDK HLE (`libandroid.so` `ANativeWindow_*` / `AAssetManager_*` / `AAsset_*` and `libjnigraphics.so` `AndroidBitmap_*` with 32-bit shadow pixel buffers). |
 | `jni_bridge.h/.cpp` | Bidirectional 32<->64 `JavaVM`/`JNIEnv` proxy, generation-tagged handle table with scoped local-ref frames, and `RegisterNatives` reflection binder for `Java_*` exports. |
 | `jni_trampoline.cpp` | Runtime ARM64 machine-code trampolines translating host `JNIEnv` calls into guest ARM32 AAPCS calls. |
 | `shim_arm64.c` | Universal ~9.3 KB ARM64 `JNI_OnLoad` shim patched per-library via `TINYDROID32_LIBNAME_SLOT`. |

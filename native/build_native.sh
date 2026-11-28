@@ -45,6 +45,7 @@ SRCS=(
   "$SCRIPT_DIR/hle_libc.cpp"
   "$SCRIPT_DIR/hle_gles.cpp"
   "$SCRIPT_DIR/hle_opensles.cpp"
+  "$SCRIPT_DIR/hle_android.cpp"
   "$SCRIPT_DIR/jni_bridge.cpp"
   "$SCRIPT_DIR/jni_trampoline.cpp"
   "$SCRIPT_DIR/tinydroid32_jni.cpp"

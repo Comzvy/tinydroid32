@@ -14,6 +14,7 @@ namespace tinydroid32 {
 void register_hle_libc();
 void register_hle_gles();
 void register_hle_opensles();
+void register_hle_android();
 } // namespace tinydroid32
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -27,6 +28,7 @@ Java_com_tinydroid32_emulator_TinyDroidNative_runSelfTest(JNIEnv* env, jclass) {
     register_hle_libc();
     register_hle_gles();
     register_hle_opensles();
+    register_hle_android();
     init_elf_loader();
 
     JavaVM* vm = nullptr;

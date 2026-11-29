@@ -933,6 +933,7 @@ void hle_fread(GuestThread& t) {
     FILE* f = guest_to_file(va);
     uint32_t r = f ? static_cast<uint32_t>(std::fread(guest_to_host(t.get_reg(0)), t.get_reg(1), t.get_reg(2), f)) : 0;
     if (f) sync_guest_file(va, f);
+    if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
     t.ret_u32(r);
 }
 void hle_fwrite(GuestThread& t) {
@@ -1098,7 +1099,12 @@ void hle_open(GuestThread& t) {
     t.ret_s32(r);
 }
 void hle_close(GuestThread& t) { int r = close(static_cast<int>(t.get_reg(0))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(r); }
-void hle_read(GuestThread& t) { ssize_t r = read(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
+void hle_read(GuestThread& t) {
+    ssize_t r = read(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2));
+    if (r < 0) set_guest_errno(t, errno);
+    if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+    t.ret_s32(static_cast<int32_t>(r));
+}
 void hle_write(GuestThread& t) { ssize_t r = write(static_cast<int>(t.get_reg(0)), guest_to_host_const(t.get_reg(1)), t.get_reg(2)); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
 void hle_writev(GuestThread& t) {
     int fd = static_cast<int>(t.get_reg(0));
@@ -1118,6 +1124,7 @@ void hle_writev(GuestThread& t) {
 void hle_pread(GuestThread& t) {
     ssize_t r = pread(static_cast<int>(t.get_reg(0)), guest_to_host(t.get_reg(1)), t.get_reg(2), static_cast<off_t>(static_cast<int32_t>(t.get_reg(3))));
     if (r < 0) set_guest_errno(t, errno);
+    if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
     t.ret_s32(static_cast<int32_t>(r));
 }
 void hle_lseek(GuestThread& t) { off_t r = lseek(static_cast<int>(t.get_reg(0)), static_cast<int32_t>(t.get_reg(1)), static_cast<int>(t.get_reg(2))); if (r < 0) set_guest_errno(t, errno); t.ret_s32(static_cast<int32_t>(r)); }
@@ -2478,13 +2485,29 @@ void hle_sem_destroy(GuestThread& t) {
 }
 void hle_sem_wait(GuestThread& t) {
     sem_t* s = lookup_sem(t.get_reg(0));
-    int r = s ? sem_wait(s) : -1;
-    if (r < 0) {
-        int err = s ? errno : EINVAL;
-        if (err == EINTR) t.deliver_pending_signals(0, false);
-        set_guest_errno(t, err);
+    if (!s) { set_guest_errno(t, EINVAL); t.ret_s32(-1); return; }
+    if (sem_trywait(s) == 0) {
+        if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        t.ret_s32(0);
+        return;
     }
-    t.ret_s32(r);
+    while (true) {
+        struct timespec slice = realtime_plus_ms(10);
+        int r = sem_timedwait(s, &slice);
+        if (r == 0) {
+            if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+            t.ret_s32(0);
+            return;
+        }
+        int err = errno;
+        if (err == ETIMEDOUT || err == EINTR) {
+            if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+            continue;
+        }
+        set_guest_errno(t, err);
+        t.ret_s32(-1);
+        return;
+    }
 }
 void hle_sem_trywait(GuestThread& t) {
     sem_t* s = lookup_sem(t.get_reg(0));
@@ -2495,16 +2518,32 @@ void hle_sem_trywait(GuestThread& t) {
 void hle_sem_timedwait(GuestThread& t) {
     sem_t* s = lookup_sem(t.get_reg(0));
     BionicTimespec32 ts32 = guest_read<BionicTimespec32>(t.get_reg(1));
-    struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
-    int r = s ? sem_timedwait(s, &ts) : -1;
-    if (r < 0) {
-        int err = s ? errno : EINVAL;
-        if (err == EINTR || t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
-        set_guest_errno(t, err);
-    } else if (t.has_pending_unmasked_signals()) {
-        t.deliver_pending_signals(0, false);
+    if (!s || ts32.tv_nsec < 0 || ts32.tv_nsec >= 1000000000) {
+        set_guest_errno(t, EINVAL);
+        t.ret_s32(-1);
+        return;
     }
-    t.ret_s32(r);
+    struct timespec ts{ts32.tv_sec, ts32.tv_nsec};
+    while (true) {
+        struct timespec slice = realtime_plus_ms(10);
+        bool capped = ts_earlier(slice, ts);
+        struct timespec wait_ts = capped ? slice : ts;
+        int r = sem_timedwait(s, &wait_ts);
+        if (r == 0) {
+            if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+            t.ret_s32(0);
+            return;
+        }
+        int err = errno;
+        if (err == EINTR || (err == ETIMEDOUT && capped)) {
+            if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+            continue;
+        }
+        if (t.has_pending_unmasked_signals()) t.deliver_pending_signals(0, false);
+        set_guest_errno(t, err);
+        t.ret_s32(-1);
+        return;
+    }
 }
 void hle_sem_post(GuestThread& t) {
     sem_t* s = lookup_sem(t.get_reg(0));

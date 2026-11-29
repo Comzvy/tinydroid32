@@ -64,7 +64,7 @@ void ensure_host_noop_signals() {
         struct sigaction sa{};
         sa.sa_handler = host_noop_signal_handler;
         sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0; // no SA_RESTART so blocking syscalls return EINTR
+        sa.sa_flags = SA_RESTART;
         sigaction(SIGPWR, &sa, nullptr);
         sigaction(SIGXCPU, &sa, nullptr);
     });

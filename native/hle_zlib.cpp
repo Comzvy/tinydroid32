@@ -1,12 +1,16 @@
 #include "cpu_thread.h"
 #include "guest_mem.h"
 
+#include <android/log.h>
+#include <atomic>
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <zlib.h>
+
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "TinyDroid32", __VA_ARGS__)
 
 namespace tinydroid32 {
 
@@ -71,6 +75,8 @@ static void sync_out_zstream(uint32_t guest_va, const z_stream* zs) {
     g.next_out = host_to_guest(zs->next_out);
     g.avail_out = zs->avail_out;
     g.total_out = static_cast<uint32_t>(zs->total_out);
+    g.msg = zs->msg ? guest_intern_string(zs->msg) : 0;
+    g.state = zs->state ? 0x5A4C4942u : 0u;
     g.data_type = zs->data_type;
     g.adler = static_cast<uint32_t>(zs->adler);
     guest_write(guest_va, g);
@@ -96,29 +102,33 @@ void hle_adler32(GuestThread& t) {
 
 void hle_inflateInit_(GuestThread& t) {
     using Fn = int (*)(z_streamp, const char*, int);
+    using EndFn = int (*)(z_streamp);
     static auto fn = reinterpret_cast<Fn>(sym_z("inflateInit_"));
+    static auto end_fn = reinterpret_cast<EndFn>(sym_z("inflateEnd"));
     uint32_t va = t.get_reg(0);
-    const char* ver = guest_str(t.get_reg(1));
     z_stream* zs = get_or_create_zstream(va);
     if (!fn || !zs) { t.ret_s32(Z_STREAM_ERROR); return; }
+    if (zs->state && end_fn) end_fn(zs);
     std::memset(zs, 0, sizeof(z_stream));
     sync_in_zstream(va, zs);
-    int r = fn(zs, ver ? ver : ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+    int r = fn(zs, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
     sync_out_zstream(va, zs);
     t.ret_s32(r);
 }
 
 void hle_inflateInit2_(GuestThread& t) {
     using Fn = int (*)(z_streamp, int, const char*, int);
+    using EndFn = int (*)(z_streamp);
     static auto fn = reinterpret_cast<Fn>(sym_z("inflateInit2_"));
+    static auto end_fn = reinterpret_cast<EndFn>(sym_z("inflateEnd"));
     uint32_t va = t.get_reg(0);
     int wbits = static_cast<int>(t.get_reg(1));
-    const char* ver = guest_str(t.get_reg(2));
     z_stream* zs = get_or_create_zstream(va);
     if (!fn || !zs) { t.ret_s32(Z_STREAM_ERROR); return; }
+    if (zs->state && end_fn) end_fn(zs);
     std::memset(zs, 0, sizeof(z_stream));
     sync_in_zstream(va, zs);
-    int r = fn(zs, wbits, ver ? ver : ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+    int r = fn(zs, wbits, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
     sync_out_zstream(va, zs);
     t.ret_s32(r);
 }
@@ -126,12 +136,19 @@ void hle_inflateInit2_(GuestThread& t) {
 void hle_inflate(GuestThread& t) {
     using Fn = int (*)(z_streamp, int);
     static auto fn = reinterpret_cast<Fn>(sym_z("inflate"));
+    static std::atomic<int> err_logs{0};
     uint32_t va = t.get_reg(0);
     int flush = static_cast<int>(t.get_reg(1));
     z_stream* zs = get_or_create_zstream(va);
     if (!fn || !zs) { t.ret_s32(Z_STREAM_ERROR); return; }
     sync_in_zstream(va, zs);
     int r = fn(zs, flush);
+    if (r != Z_OK && r != Z_STREAM_END && err_logs.fetch_add(1) < 8) {
+        LOGE("hle_inflate error r=%d msg=%s va=0x%08x next_in=0x%08x avail_in=%u avail_out=%u total_in=%lu total_out=%lu",
+             r, zs->msg ? zs->msg : "<null>", va, host_to_guest(zs->next_in),
+             zs->avail_in, zs->avail_out, static_cast<unsigned long>(zs->total_in),
+             static_cast<unsigned long>(zs->total_out));
+    }
     sync_out_zstream(va, zs);
     t.ret_s32(r);
 }
@@ -167,22 +184,26 @@ void hle_inflateEnd(GuestThread& t) {
 
 void hle_deflateInit_(GuestThread& t) {
     using Fn = int (*)(z_streamp, int, const char*, int);
+    using EndFn = int (*)(z_streamp);
     static auto fn = reinterpret_cast<Fn>(sym_z("deflateInit_"));
+    static auto end_fn = reinterpret_cast<EndFn>(sym_z("deflateEnd"));
     uint32_t va = t.get_reg(0);
     int level = static_cast<int>(t.get_reg(1));
-    const char* ver = guest_str(t.get_reg(2));
     z_stream* zs = get_or_create_zstream(va);
     if (!fn || !zs) { t.ret_s32(Z_STREAM_ERROR); return; }
+    if (zs->state && end_fn) end_fn(zs);
     std::memset(zs, 0, sizeof(z_stream));
     sync_in_zstream(va, zs);
-    int r = fn(zs, level, ver ? ver : ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+    int r = fn(zs, level, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
     sync_out_zstream(va, zs);
     t.ret_s32(r);
 }
 
 void hle_deflateInit2_(GuestThread& t) {
     using Fn = int (*)(z_streamp, int, int, int, int, int, const char*, int);
+    using EndFn = int (*)(z_streamp);
     static auto fn = reinterpret_cast<Fn>(sym_z("deflateInit2_"));
+    static auto end_fn = reinterpret_cast<EndFn>(sym_z("deflateEnd"));
     uint32_t va = t.get_reg(0);
     int level = static_cast<int>(t.get_reg(1));
     int method = static_cast<int>(t.get_reg(2));
@@ -190,12 +211,12 @@ void hle_deflateInit2_(GuestThread& t) {
     uint32_t sp = t.get_sp();
     int memLevel = static_cast<int>(guest_read<uint32_t>(sp + 0));
     int strategy = static_cast<int>(guest_read<uint32_t>(sp + 4));
-    const char* ver = guest_str(guest_read<uint32_t>(sp + 8));
     z_stream* zs = get_or_create_zstream(va);
     if (!fn || !zs) { t.ret_s32(Z_STREAM_ERROR); return; }
+    if (zs->state && end_fn) end_fn(zs);
     std::memset(zs, 0, sizeof(z_stream));
     sync_in_zstream(va, zs);
-    int r = fn(zs, level, method, wbits, memLevel, strategy, ver ? ver : ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+    int r = fn(zs, level, method, wbits, memLevel, strategy, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
     sync_out_zstream(va, zs);
     t.ret_s32(r);
 }

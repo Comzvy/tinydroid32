@@ -45,6 +45,15 @@ TinyDroid32 solves this by relocating the APK's 32-bit native libraries into `as
   - Safe `libc++_shared.so` isolation (host ARM64 `libc++_shared.so` stays intact while guest 32-bit `libc++_shared.so` loads inside guest RAM).
   - 16 KB page-aligned `STORED` `.so` entries and built-in APK Signature Scheme v2 signer on device.
 
+## Tested Working Games
+
+Verified 32-bit (`armeabi-v7a`) games running on 64-bit-only ARMv9 Android devices via TinyDroid32:
+
+| Game | Version | Package Name | Original ABI | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Need for Speed: No Limits** | `1.0.47` (`2279`) | `com.ea.game.nfs14_row` | `armeabi-v7a` | Playable |
+| **Rival Knights** | `1.2.3d` (`12325`) | `com.gameloft.android.ANMP.GloftOKHM` | `armeabi-v7a` | Playable |
+
 ## Directory Layout
 
 - [`native/`](native/README.md) — C++20 emulator core, Dynarmic integration, HLE subsystems, ELF32 loader, JNI bridge, `shim_arm64.c`, and `selftest.cpp`.
